@@ -339,7 +339,9 @@ export class AccountService {
    * Refreshing rate_limited_until is NOT a state transition per A1.
    */
   async markRateLimited(accountId: string, retryAfterSeconds: number): Promise<void> {
-    const until = new Date(Date.now() + Math.max(0.05, retryAfterSeconds) * 1000);
+    // Use PostgreSQL's own clock + small safety margin so we never send a few ms before
+    // the gateway's rate-limit window expires (which would reset the gateway timer).
+    const waitMs = Math.max(50, Math.ceil(retryAfterSeconds * 1000) + 120);
 
     const events = await withTransaction(this.pool, async (client) => {
       const locked = await client.query<AccountRow>(
@@ -351,8 +353,10 @@ export class AccountService {
 
       if (row.status === 'rate_limited') {
         await client.query(
-          'UPDATE accounts SET rate_limited_until = $2, updated_at = NOW() WHERE id = $1',
-          [accountId, until.toISOString()],
+          `UPDATE accounts
+           SET rate_limited_until = NOW() + ($2 * INTERVAL '1 millisecond'), updated_at = NOW()
+           WHERE id = $1`,
+          [accountId, waitMs],
         );
         return [] as WsEventFrame[];
       }
@@ -361,11 +365,11 @@ export class AccountService {
         await client.query(
           `UPDATE accounts
            SET status = 'rate_limited',
-               rate_limited_until = $2,
+               rate_limited_until = NOW() + ($2 * INTERVAL '1 millisecond'),
                version = version + 1,
                updated_at = NOW()
            WHERE id = $1`,
-          [accountId, until.toISOString()],
+          [accountId, waitMs],
         );
         const ev = await recordEvent(client, 'account_status_changed', {
           accountId,

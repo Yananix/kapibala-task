@@ -471,10 +471,10 @@ export class MessageService {
         gateway_group_id: string;
         client_msg_id: string;
         retry_count: number;
-        timeout_at: Date;
+        elapsed_ms: number;
       }>(
         `SELECT m.id, m.group_id, g.gateway_group_id, m.client_msg_id, m.retry_count,
-                COALESCE(m.timeout_at, m.updated_at) AS timeout_at
+                (EXTRACT(EPOCH FROM (NOW() - COALESCE(m.timeout_at, m.updated_at))) * 1000)::double precision AS elapsed_ms
          FROM messages m
          JOIN groups g ON g.id = m.group_id
          WHERE m.delivery_status = 'unknown'`,
@@ -496,8 +496,7 @@ export class MessageService {
           }
 
           // Confirmed 404: only act once > 2s after timeout_at (gateway convergence window)
-          const elapsedMs = Date.now() - row.timeout_at.getTime();
-          if (elapsedMs < this.timeoutConfirmMs) {
+          if (row.elapsed_ms < this.timeoutConfirmMs) {
             continue;
           }
 

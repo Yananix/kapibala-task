@@ -10,9 +10,11 @@ import { registerErrorHandlers } from './errors.js';
 import { EventBus } from './events/event-bus.js';
 import { GatewayClient } from './gateway/client.js';
 import { GatewaySseConsumer } from './gateway/sse-consumer.js';
+import { GroupService } from './groups/group-service.js';
 import { MessageService } from './messages/message-service.js';
 import { registerAccountRoutes } from './routes/accounts.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerGroupRoutes } from './routes/groups.js';
 import { registerMessageRoutes } from './routes/messages.js';
 import { registerWebSocketServer } from './ws/ws-hub.js';
 
@@ -23,12 +25,14 @@ export interface BuildAppOptions {
   accessTokenTtlSeconds?: number;
   startBackgroundWorkers?: boolean;
   timeoutConfirmMs?: number;
+  joinTimeoutMs?: number;
 }
 
 declare module 'fastify' {
   interface FastifyInstance {
     authService: AuthService;
     accountService: AccountService;
+    groupService: GroupService;
     messageService: MessageService;
     sseConsumer: GatewaySseConsumer;
     eventBus: EventBus;
@@ -46,6 +50,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     accessTokenTtlSeconds,
     startBackgroundWorkers = true,
     timeoutConfirmMs,
+    joinTimeoutMs,
   } = options;
 
   // Refuse to boot if the database schema lags behind the application code.
@@ -84,10 +89,17 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     messageService,
     eventBus,
   });
+  const groupService = new GroupService({
+    pool,
+    gateway: gatewayClient,
+    sseConsumer,
+    joinTimeoutMs,
+  });
   const requireAuth = createRequireAuth(authService);
 
   app.decorate('authService', authService);
   app.decorate('accountService', accountService);
+  app.decorate('groupService', groupService);
   app.decorate('messageService', messageService);
   app.decorate('sseConsumer', sseConsumer);
   app.decorate('eventBus', eventBus);
@@ -107,6 +119,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   registerAccountRoutes({
     app,
     accountService,
+    requireAuth,
+    requireAdmin,
+  });
+  registerGroupRoutes({
+    app,
+    groupService,
     requireAuth,
     requireAdmin,
   });
@@ -132,6 +150,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   app.addHook('onClose', async () => {
     accountService.stopRecoveryLoop();
     messageService.stopWorkers();
+    await groupService.waitForIdleJobs();
     await sseConsumer.stop();
   });
 
