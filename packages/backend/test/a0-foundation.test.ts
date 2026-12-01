@@ -37,7 +37,7 @@ describe('A0 Foundation', () => {
 
     pool = createPool(testDbUrl);
     await pool.query(
-      'DROP TABLE IF EXISTS jobs, gateway_event_dlq, processed_gateway_events, gateway_sync_state, sequence_run_steps, sequence_runs, sequences, messages, group_members, groups, refresh_tokens, auth_sessions, schema_migrations, system_events, accounts, users CASCADE',
+      'DROP TABLE IF EXISTS agent_tool_executions, agent_idempotency_keys, agent_pending_messages, agent_run_steps, agent_runs, jobs, gateway_event_dlq, processed_gateway_events, gateway_sync_state, sequence_run_steps, sequence_runs, sequences, messages, group_members, groups, refresh_tokens, auth_sessions, schema_migrations, system_events, accounts, users CASCADE',
     );
   });
 

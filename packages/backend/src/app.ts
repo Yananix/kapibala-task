@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type preHandlerHookHandler } from 'fastify';
 import type pg from 'pg';
 import { AccountService } from './accounts/account-service.js';
+import { AgentService } from './agent/agent-service.js';
 import { AuthService } from './auth/auth-service.js';
 import { createRequireAuth, requireAdmin } from './auth/middleware.js';
 import type { AppConfig } from './config.js';
@@ -13,6 +14,7 @@ import { GatewaySseConsumer } from './gateway/sse-consumer.js';
 import { GroupService } from './groups/group-service.js';
 import { MessageService } from './messages/message-service.js';
 import { registerAccountRoutes } from './routes/accounts.js';
+import { registerAgentRoutes } from './routes/agent.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerGroupRoutes } from './routes/groups.js';
 import { registerMessageRoutes } from './routes/messages.js';
@@ -26,6 +28,9 @@ export interface BuildAppOptions {
   startBackgroundWorkers?: boolean;
   timeoutConfirmMs?: number;
   joinTimeoutMs?: number;
+  agentTurnTimeoutMs?: number;
+  agentWallClockLimitMs?: number;
+  agentSendWaitMs?: number;
 }
 
 declare module 'fastify' {
@@ -34,6 +39,7 @@ declare module 'fastify' {
     accountService: AccountService;
     groupService: GroupService;
     messageService: MessageService;
+    agentService: AgentService;
     sseConsumer: GatewaySseConsumer;
     eventBus: EventBus;
     gatewayClient: GatewayClient;
@@ -51,6 +57,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     startBackgroundWorkers = true,
     timeoutConfirmMs,
     joinTimeoutMs,
+    agentTurnTimeoutMs,
+    agentWallClockLimitMs,
+    agentSendWaitMs,
   } = options;
 
   // Refuse to boot if the database schema lags behind the application code.
@@ -95,12 +104,27 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     sseConsumer,
     joinTimeoutMs,
   });
+  const agentService = new AgentService({
+    pool,
+    agentUrl: config.AGENT_URL,
+    gateway: gatewayClient,
+    messageService,
+    eventBus,
+    turnTimeoutMs: agentTurnTimeoutMs ?? config.AGENT_TURN_TIMEOUT_MS,
+    wallClockLimitMs: agentWallClockLimitMs,
+    sendWaitMs: agentSendWaitMs,
+  });
+
+  groupService.setActiveAgentRunLookup((groupId) => agentService.getActiveRunIdForGroup(groupId));
+  sseConsumer.onExternalMessage((msg) => agentService.handleExternalMessage(msg));
+
   const requireAuth = createRequireAuth(authService);
 
   app.decorate('authService', authService);
   app.decorate('accountService', accountService);
   app.decorate('groupService', groupService);
   app.decorate('messageService', messageService);
+  app.decorate('agentService', agentService);
   app.decorate('sseConsumer', sseConsumer);
   app.decorate('eventBus', eventBus);
   app.decorate('gatewayClient', gatewayClient);
@@ -134,6 +158,11 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     requireAuth,
     requireAdmin,
   });
+  registerAgentRoutes({
+    app,
+    agentService,
+    requireAuth,
+  });
   registerWebSocketServer({
     app,
     pool,
@@ -145,11 +174,13 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     accountService.startRecoveryLoop(150);
     messageService.startWorkers(120);
     sseConsumer.start();
+    void agentService.resumeRunningRuns().catch(() => {});
   }
 
   app.addHook('onClose', async () => {
     accountService.stopRecoveryLoop();
     messageService.stopWorkers();
+    await agentService.stop();
     await groupService.waitForIdleJobs();
     await sseConsumer.stop();
   });
