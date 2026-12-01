@@ -99,7 +99,7 @@ export class AccountService {
          SET status = 'skipped',
              sent_at = COALESCE(sent_at, NOW()),
              updated_at = NOW()
-         WHERE status = 'pending'
+         WHERE status IN ('pending', 'accepted')
            AND (account_id = $1 OR client_msg_id = ANY($2::text[]))`,
         [accountId, cancelledClientIds],
       );

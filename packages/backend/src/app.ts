@@ -18,6 +18,8 @@ import { registerAgentRoutes } from './routes/agent.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerGroupRoutes } from './routes/groups.js';
 import { registerMessageRoutes } from './routes/messages.js';
+import { registerSequenceRoutes } from './routes/sequences.js';
+import { SequenceService } from './sequences/sequence-service.js';
 import { registerWebSocketServer } from './ws/ws-hub.js';
 
 export interface BuildAppOptions {
@@ -40,6 +42,7 @@ declare module 'fastify' {
     groupService: GroupService;
     messageService: MessageService;
     agentService: AgentService;
+    sequenceService: SequenceService;
     sseConsumer: GatewaySseConsumer;
     eventBus: EventBus;
     gatewayClient: GatewayClient;
@@ -114,9 +117,17 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     wallClockLimitMs: agentWallClockLimitMs,
     sendWaitMs: agentSendWaitMs,
   });
+  const sequenceService = new SequenceService({
+    pool,
+    messageService,
+    eventBus,
+  });
 
   groupService.setActiveAgentRunLookup((groupId) => agentService.getActiveRunIdForGroup(groupId));
   sseConsumer.onExternalMessage((msg) => agentService.handleExternalMessage(msg));
+  messageService.onMessageSent(() => {
+    void sequenceService.tick().catch(() => {});
+  });
 
   const requireAuth = createRequireAuth(authService);
 
@@ -125,6 +136,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   app.decorate('groupService', groupService);
   app.decorate('messageService', messageService);
   app.decorate('agentService', agentService);
+  app.decorate('sequenceService', sequenceService);
   app.decorate('sseConsumer', sseConsumer);
   app.decorate('eventBus', eventBus);
   app.decorate('gatewayClient', gatewayClient);
@@ -163,6 +175,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     agentService,
     requireAuth,
   });
+  registerSequenceRoutes({
+    app,
+    sequenceService,
+    requireAuth,
+    requireAdmin,
+  });
   registerWebSocketServer({
     app,
     pool,
@@ -174,10 +192,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     accountService.startRecoveryLoop(150);
     messageService.startWorkers(120);
     sseConsumer.start();
+    sequenceService.startScheduler(120);
     void agentService.resumeRunningRuns().catch(() => {});
   }
 
   app.addHook('onClose', async () => {
+    sequenceService.stopScheduler();
     accountService.stopRecoveryLoop();
     messageService.stopWorkers();
     await agentService.stop();
