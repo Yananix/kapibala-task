@@ -36,7 +36,9 @@ describe('A0 Foundation', () => {
     }
 
     pool = createPool(testDbUrl);
-    await pool.query('DROP TABLE IF EXISTS schema_migrations, system_events, accounts, users CASCADE');
+    await pool.query(
+      'DROP TABLE IF EXISTS refresh_tokens, auth_sessions, schema_migrations, system_events, accounts, users CASCADE',
+    );
   });
 
   afterAll(async () => {
@@ -53,10 +55,11 @@ describe('A0 Foundation', () => {
 
   it('applies migrations idempotently', async () => {
     const expected = getExpectedSchemaVersion();
-    expect(expected).toBeGreaterThanOrEqual(2);
+    expect(expected).toBeGreaterThanOrEqual(3);
+    const allVersions = Array.from({ length: expected }, (_, i) => i + 1);
 
     const first = await runMigrations(pool);
-    expect(first.applied).toEqual([1, 2]);
+    expect(first.applied).toEqual(allVersions);
     expect(first.currentVersion).toBe(expected);
 
     const second = await runMigrations(pool);
@@ -66,13 +69,14 @@ describe('A0 Foundation', () => {
 
   it('refuses to start when database schema lags behind code', async () => {
     const config = loadConfig({ DATABASE_URL: testDbUrl });
-    await pool.query('DELETE FROM schema_migrations WHERE version = $1', [2]);
+    const latest = getExpectedSchemaVersion();
+    await pool.query('DELETE FROM schema_migrations WHERE version = $1', [latest]);
 
     await expect(buildApp({ config, pool })).rejects.toThrow(SchemaOutdatedError);
 
     // Restore migration state
     const restored = await runMigrations(pool);
-    expect(restored.applied).toEqual([2]);
+    expect(restored.applied).toEqual([latest]);
   });
 
   it('serves GET /api/health and uniform 404 error format once schema is current', async () => {
