@@ -1,0 +1,17 @@
+{
+  "name": "kapibala-task",
+  "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm --workspace=@kapibala/shared run build && npm --workspace=@kapibala/backend run build && npm --workspace=@kapibala/mock-gateway run build && npm --workspace=@kapibala/mock-agent run build && npm --workspace=@kapibala/frontend run build",
+    "typecheck": "npm --workspace=@kapibala/shared run build && npm --workspace=@kapibala/backend run typecheck && npm --workspace=@kapibala/mock-gateway run typecheck && npm --workspace=@kapibala/mock-agent run typecheck && npm --workspace=@kapibala/frontend run typecheck",
+    "db:migrate": "npm --workspace=@kapibala/backend run db:migrate",
+    "test": "npm --workspace=@kapibala/backend run test",
+    "dev:backend": "npm --workspace=@kapibala/backend run dev"
+  }
+}
