@@ -15,5 +15,70 @@ services:
       timeout: 5s
       retries: 10
 
+  mock-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+    command: ["node", "packages/mock-gateway/dist/server.js"]
+    environment:
+      PORT: 4001
+    ports:
+      - "${GATEWAY_PORT:-4001}:4001"
+
+  mock-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+    command: ["node", "packages/mock-agent/dist/server.js"]
+    environment:
+      PORT: 4002
+    ports:
+      - "${AGENT_PORT:-4002}:4002"
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+    command: ["node", "packages/backend/dist/db/migrate-cli.js"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/kapibala
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+    command: ["node", "packages/backend/dist/server.js"]
+    environment:
+      PORT: 3000
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/kapibala
+      GATEWAY_URL: http://mock-gateway:4001
+      AGENT_URL: http://mock-agent:4002
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-production}
+      AGENT_TURN_TIMEOUT_MS: ${AGENT_TURN_TIMEOUT_MS:-12000}
+    ports:
+      - "${PORT:-3000}:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      mock-gateway:
+        condition: service_started
+      mock-agent:
+        condition: service_started
+
+  frontend:
+    build:
+      context: .
+      dockerfile: packages/frontend/Dockerfile
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+    depends_on:
+      - backend
+
 volumes:
   pgdata:

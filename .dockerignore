@@ -1,0 +1,9 @@
+node_modules
+**/node_modules
+dist
+**/dist
+.git
+.env
+coverage
+*.tsbuildinfo
+.DS_Store

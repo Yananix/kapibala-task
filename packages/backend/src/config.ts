@@ -23,8 +23,6 @@ const ConfigSchema = z.object({
   GATEWAY_URL: z.string().url().default('http://localhost:4001'),
   AGENT_URL: z.string().url().default('http://localhost:4002'),
   JWT_SECRET: z.string().min(1).default('dev-secret-change-in-production'),
-  MEDIA_DIR: z.string().min(1).default('./media'),
-  MEDIA_RETENTION_DAYS: z.coerce.number().int().min(1).default(30),
   AGENT_TURN_TIMEOUT_MS: z.coerce.number().int().min(1000).default(12000),
 });
 
