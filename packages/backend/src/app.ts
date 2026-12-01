@@ -9,8 +9,11 @@ import { assertSchemaUpToDate } from './db/migrator.js';
 import { registerErrorHandlers } from './errors.js';
 import { EventBus } from './events/event-bus.js';
 import { GatewayClient } from './gateway/client.js';
+import { GatewaySseConsumer } from './gateway/sse-consumer.js';
+import { MessageService } from './messages/message-service.js';
 import { registerAccountRoutes } from './routes/accounts.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerMessageRoutes } from './routes/messages.js';
 import { registerWebSocketServer } from './ws/ws-hub.js';
 
 export interface BuildAppOptions {
@@ -19,12 +22,15 @@ export interface BuildAppOptions {
   logger?: boolean;
   accessTokenTtlSeconds?: number;
   startBackgroundWorkers?: boolean;
+  timeoutConfirmMs?: number;
 }
 
 declare module 'fastify' {
   interface FastifyInstance {
     authService: AuthService;
     accountService: AccountService;
+    messageService: MessageService;
+    sseConsumer: GatewaySseConsumer;
     eventBus: EventBus;
     gatewayClient: GatewayClient;
     requireAuth: preHandlerHookHandler;
@@ -39,6 +45,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     logger = false,
     accessTokenTtlSeconds,
     startBackgroundWorkers = true,
+    timeoutConfirmMs,
   } = options;
 
   // Refuse to boot if the database schema lags behind the application code.
@@ -63,10 +70,26 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     gateway: gatewayClient,
     eventBus,
   });
+  const messageService = new MessageService({
+    pool,
+    gateway: gatewayClient,
+    accountService,
+    eventBus,
+    timeoutConfirmMs,
+  });
+  const sseConsumer = new GatewaySseConsumer({
+    pool,
+    gatewayUrl: config.GATEWAY_URL,
+    accountService,
+    messageService,
+    eventBus,
+  });
   const requireAuth = createRequireAuth(authService);
 
   app.decorate('authService', authService);
   app.decorate('accountService', accountService);
+  app.decorate('messageService', messageService);
+  app.decorate('sseConsumer', sseConsumer);
   app.decorate('eventBus', eventBus);
   app.decorate('gatewayClient', gatewayClient);
   app.decorate('requireAuth', requireAuth);
@@ -87,6 +110,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     requireAuth,
     requireAdmin,
   });
+  registerMessageRoutes({
+    app,
+    messageService,
+    requireAuth,
+    requireAdmin,
+  });
   registerWebSocketServer({
     app,
     pool,
@@ -96,10 +125,14 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
 
   if (startBackgroundWorkers) {
     accountService.startRecoveryLoop(150);
+    messageService.startWorkers(120);
+    sseConsumer.start();
   }
 
   app.addHook('onClose', async () => {
     accountService.stopRecoveryLoop();
+    messageService.stopWorkers();
+    await sseConsumer.stop();
   });
 
   return app;

@@ -93,4 +93,88 @@ export class GatewayClient {
   async disconnectAccount(accountId: string): Promise<void> {
     await this.requestJson('POST', `/accounts/${encodeURIComponent(accountId)}/disconnect`);
   }
+
+  async createGroup(creatorAccountId: string): Promise<{ groupId: string }> {
+    return this.requestJson<{ groupId: string }>('POST', '/groups', { creatorAccountId });
+  }
+
+  async createInvite(gatewayGroupId: string): Promise<{ inviteLink: string; readyAfterMs: number }> {
+    return this.requestJson<{ inviteLink: string; readyAfterMs: number }>(
+      'POST',
+      `/groups/${encodeURIComponent(gatewayGroupId)}/invite`,
+    );
+  }
+
+  async joinGroup(
+    gatewayGroupId: string,
+    params: { accountId: string; inviteLink: string },
+  ): Promise<{ accepted: boolean }> {
+    return this.requestJson<{ accepted: boolean }>(
+      'POST',
+      `/groups/${encodeURIComponent(gatewayGroupId)}/join`,
+      params,
+    );
+  }
+
+  async promoteMember(
+    gatewayGroupId: string,
+    params: { byAccountId: string; accountId: string },
+  ): Promise<void> {
+    await this.requestJson('POST', `/groups/${encodeURIComponent(gatewayGroupId)}/promote`, params);
+  }
+
+  async kickMember(
+    gatewayGroupId: string,
+    params: { byAccountId: string; targetPlatformUserId: string },
+  ): Promise<{ kicked: boolean }> {
+    return this.requestJson<{ kicked: boolean }>(
+      'POST',
+      `/groups/${encodeURIComponent(gatewayGroupId)}/kick`,
+      params,
+      10_000,
+    );
+  }
+
+  async leaveGroup(gatewayGroupId: string, accountId: string): Promise<void> {
+    await this.requestJson('POST', `/groups/${encodeURIComponent(gatewayGroupId)}/leave`, {
+      accountId,
+    });
+  }
+
+  async getGroupMembers(gatewayGroupId: string): Promise<Array<{ platformUserId: string }>> {
+    return this.requestJson<Array<{ platformUserId: string }>>(
+      'GET',
+      `/groups/${encodeURIComponent(gatewayGroupId)}/members`,
+    );
+  }
+
+  async sendMessage(
+    gatewayGroupId: string,
+    params: { accountId: string; clientMsgId: string; text: string },
+  ): Promise<{ accepted: boolean }> {
+    return this.requestJson<{ accepted: boolean }>(
+      'POST',
+      `/groups/${encodeURIComponent(gatewayGroupId)}/send`,
+      params,
+    );
+  }
+
+  async getMessageByClientId(
+    gatewayGroupId: string,
+    clientMsgId: string,
+  ): Promise<{ msgId: string; sentAt: string } | null> {
+    try {
+      return await this.requestJson<{ msgId: string; sentAt: string }>(
+        'GET',
+        `/groups/${encodeURIComponent(gatewayGroupId)}/messages/by-client-id/${encodeURIComponent(clientMsgId)}`,
+        undefined,
+        5_000,
+      );
+    } catch (err) {
+      if (err instanceof GatewayError && err.status === 404) {
+        return null;
+      }
+      throw err;
+    }
+  }
 }
