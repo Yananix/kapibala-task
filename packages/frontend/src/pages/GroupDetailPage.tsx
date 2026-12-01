@@ -1,0 +1,534 @@
+import type { DeliveryStatus } from '@kapibala/shared';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
+import { ApiClientError, apiRequest } from '../api/client';
+import type { AgentRunDto, GroupDto, JobDto, MessageDto, MessagesPageDto } from '../api/types';
+import { useAuth } from '../context/AuthContext';
+
+const DELIVERY_BADGE: Record<DeliveryStatus, string> = {
+  queued: 'bg-slate-100 text-slate-700',
+  accepted: 'bg-blue-100 text-blue-700',
+  sent: 'bg-emerald-100 text-emerald-700',
+  failed: 'bg-red-100 text-red-700',
+  unknown: 'bg-amber-100 text-amber-800',
+  cancelled: 'bg-rose-100 text-rose-700',
+};
+
+function messageKey(m: MessageDto): string {
+  return m.msgId ? `m:${m.msgId}` : `c:${m.clientMsgId ?? m.sentAt}`;
+}
+
+function mergeMessages(existing: MessageDto[], incoming: MessageDto[]): MessageDto[] {
+  const byClient = new Map<string, MessageDto>();
+  const byMsg = new Map<string, MessageDto>();
+  const ordered: MessageDto[] = [];
+
+  for (const m of [...incoming, ...existing]) {
+    const existingByMsg = m.msgId ? byMsg.get(m.msgId) : undefined;
+    const existingByClient = m.clientMsgId ? byClient.get(m.clientMsgId) : undefined;
+    const prev = existingByMsg ?? existingByClient;
+    if (prev) {
+      Object.assign(prev, m);
+    } else {
+      const copy = { ...m };
+      ordered.push(copy);
+      if (copy.msgId) byMsg.set(copy.msgId, copy);
+      if (copy.clientMsgId) byClient.set(copy.clientMsgId, copy);
+    }
+  }
+
+  ordered.sort((a, b) => new Date(b.sentAt).getTime() - new Date(a.sentAt).getTime());
+  return ordered;
+}
+
+export const GroupDetailPage: React.FC = () => {
+  const { id } = useParams<{ id: string }>();
+  const groupId = id ?? '';
+  const { isAdmin, subscribeWs } = useAuth();
+
+  const [group, setGroup] = useState<GroupDto | null>(null);
+  const [messages, setMessages] = useState<MessageDto[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [agentRuns, setAgentRuns] = useState<AgentRunDto[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Send message state
+  const [senderAccountId, setSenderAccountId] = useState('');
+  const [messageText, setMessageText] = useState('');
+  const [sending, setSending] = useState(false);
+
+  // Leave-all job
+  const [leaveJob, setLeaveJob] = useState<{ jobId: string; job: JobDto } | null>(null);
+
+  const loadGroup = useCallback(async () => {
+    if (!groupId) return;
+    const g = await apiRequest<GroupDto>(`/api/groups/${encodeURIComponent(groupId)}`);
+    setGroup(g);
+    setSenderAccountId((prev) => {
+      if (prev && g.members.some((m) => m.accountId === prev)) return prev;
+      return g.members.find((m) => m.accountId)?.accountId ?? '';
+    });
+  }, [groupId]);
+
+  const loadLatestMessages = useCallback(async () => {
+    if (!groupId) return;
+    const page = await apiRequest<MessagesPageDto>(
+      `/api/groups/${encodeURIComponent(groupId)}/messages?limit=50`,
+    );
+    setMessages((prev) => {
+      if (prev.length === 0) {
+        setNextCursor(page.nextCursor);
+        return page.items;
+      }
+      return mergeMessages(prev, page.items);
+    });
+  }, [groupId]);
+
+  const loadAgentRuns = useCallback(async () => {
+    if (!groupId) return;
+    const runs = await apiRequest<AgentRunDto[]>(
+      `/api/groups/${encodeURIComponent(groupId)}/agent-runs`,
+    );
+    setAgentRuns(runs);
+  }, [groupId]);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setMessages([]);
+    setNextCursor(null);
+    Promise.all([loadGroup(), loadLatestMessages(), loadAgentRuns()])
+      .then(() => {
+        if (active) setError(null);
+      })
+      .catch((err) => {
+        if (active) {
+          setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '加载群详情失败');
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [loadGroup, loadLatestMessages, loadAgentRuns]);
+
+  // Real-time WS updates
+  useEffect(() => {
+    return subscribeWs((frame) => {
+      const payload = frame.payload as { groupId?: string };
+      if (frame.type === 'message' && (!payload.groupId || payload.groupId === groupId)) {
+        void loadLatestMessages();
+      } else if (frame.type === 'agent_run' && (!payload.groupId || payload.groupId === groupId)) {
+        void loadAgentRuns();
+        void loadGroup();
+      } else if (
+        frame.type === 'account_terminal' ||
+        (frame.type === 'sequence_run' && payload.groupId === groupId)
+      ) {
+        void loadGroup();
+      }
+    });
+  }, [subscribeWs, groupId, loadLatestMessages, loadAgentRuns, loadGroup]);
+
+  // Poll leave-all job
+  useEffect(() => {
+    if (!leaveJob || leaveJob.job.status !== 'running') return;
+    const timer = window.setInterval(async () => {
+      try {
+        const job = await apiRequest<JobDto>(`/api/jobs/${encodeURIComponent(leaveJob.jobId)}`);
+        setLeaveJob({ jobId: leaveJob.jobId, job });
+        if (job.status !== 'running') {
+          window.clearInterval(timer);
+          void loadGroup();
+        }
+      } catch {
+        window.clearInterval(timer);
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [leaveJob, loadGroup]);
+
+  const handleLoadOlder = async () => {
+    if (!nextCursor || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const page = await apiRequest<MessagesPageDto>(
+        `/api/groups/${encodeURIComponent(groupId)}/messages?before=${encodeURIComponent(nextCursor)}&limit=50`,
+      );
+      setMessages((prev) => mergeMessages(prev, page.items));
+      setNextCursor(page.nextCursor);
+    } catch (err) {
+      setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '加载更早消息失败');
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
+
+  const handleToggleSetting = async (field: 'agentEnabled' | 'autoKickEnabled') => {
+    if (!group) return;
+    try {
+      await apiRequest(`/api/groups/${encodeURIComponent(group.id)}`, {
+        method: 'PATCH',
+        body: { [field]: !group[field] },
+      });
+      await loadGroup();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '更新设置失败');
+    }
+  };
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!senderAccountId || !messageText.trim()) return;
+    setSending(true);
+    setError(null);
+    try {
+      await apiRequest(`/api/groups/${encodeURIComponent(groupId)}/send`, {
+        method: 'POST',
+        body: { accountId: senderAccountId, text: messageText.trim() },
+      });
+      setMessageText('');
+      await loadLatestMessages();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '发送消息失败');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleLeaveAll = async () => {
+    if (!group) return;
+    setError(null);
+    try {
+      const { jobId } = await apiRequest<{ jobId: string }>(
+        `/api/groups/${encodeURIComponent(group.id)}/leave-all`,
+        { method: 'POST' },
+      );
+      setLeaveJob({ jobId, job: { status: 'running', errors: [] } });
+    } catch (err) {
+      setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '退群任务提交失败');
+    }
+  };
+
+  if (loading) {
+    return <div className="text-sm text-slate-500 py-8">加载群详情中...</div>;
+  }
+
+  if (!group) {
+    return (
+      <div className="space-y-3">
+        <Link to="/groups" className="text-sm text-indigo-600 hover:underline">
+          ← 返回群组列表
+        </Link>
+        <div className="p-4 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
+          {error ?? '群组不存在'}
+        </div>
+      </div>
+    );
+  }
+
+  const blockedRuns = agentRuns.filter((r) => r.status === 'blocked');
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <Link to="/groups" className="text-xs text-slate-500 hover:text-slate-800">
+              ← 群组列表
+            </Link>
+            <span className="text-slate-300">/</span>
+            <h1 className="text-lg font-semibold text-slate-900 font-mono">{group.id}</h1>
+            <span
+              className={`px-2 py-0.5 rounded-full text-xs font-medium border ${
+                group.status === 'active'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : group.status === 'unreachable'
+                    ? 'bg-red-50 text-red-700 border-red-200'
+                    : 'bg-slate-100 text-slate-600 border-slate-200'
+              }`}
+            >
+              {group.status}
+            </span>
+          </div>
+          <p className="text-xs text-slate-500 mt-1 font-mono">
+            gatewayGroupId: {group.gatewayGroupId} · 群主: {group.creatorAccountId}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Link
+            to={`/sequences?groupId=${encodeURIComponent(group.id)}`}
+            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            定时序列
+          </Link>
+
+          {isAdmin && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleToggleSetting('agentEnabled')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer ${
+                  group.agentEnabled
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-white text-slate-700 border-slate-300'
+                }`}
+              >
+                Agent: {group.agentEnabled ? '已开启' : '已关闭'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleSetting('autoKickEnabled')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer ${
+                  group.autoKickEnabled
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'bg-white text-slate-700 border-slate-300'
+                }`}
+              >
+                AutoKick: {group.autoKickEnabled ? '已开启' : '已关闭'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLeaveAll()}
+                className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 cursor-pointer"
+              >
+                全员退群 (leave-all)
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {blockedRuns.length > 0 && (
+        <div className="p-4 rounded-xl bg-red-50 border-2 border-red-400 text-red-900 flex items-center justify-between gap-4">
+          <div>
+            <div className="font-semibold text-sm">
+              ⚠ 有 {blockedRuns.length} 个 Agent Run 处于 BLOCKED 状态，需要人工介入！
+            </div>
+            <div className="text-xs mt-0.5">
+              最近阻断 Run：{blockedRuns[0].id}（endReason: {blockedRuns[0].endReason ?? 'audit_blocked'}）
+            </div>
+          </div>
+          <Link
+            to={`/agent-runs/${encodeURIComponent(blockedRuns[0].id)}`}
+            className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 shrink-0"
+          >
+            查看详情
+          </Link>
+        </div>
+      )}
+
+      {error && (
+        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
+          {error}
+        </div>
+      )}
+
+      {leaveJob && (
+        <div
+          className={`p-3 rounded-lg border text-sm ${
+            leaveJob.job.status === 'failed'
+              ? 'bg-red-50 border-red-200 text-red-800'
+              : 'bg-blue-50 border-blue-200 text-blue-800'
+          }`}
+        >
+          leave-all 任务 {leaveJob.jobId}：{leaveJob.job.status}
+          {leaveJob.job.errors.length > 0 && (
+            <span className="ml-2 text-xs">
+              ({leaveJob.job.errors.map((e) => `${e.step}:${e.code}`).join(', ')})
+            </span>
+          )}
+        </div>
+      )}
+
+      <div className="grid grid-cols-12 gap-6">
+        {/* Left: Message Timeline */}
+        <div className="col-span-8 bg-white rounded-xl border border-slate-200 flex flex-col">
+          <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-900">消息时间线</h2>
+            {nextCursor && (
+              <button
+                type="button"
+                disabled={loadingOlder}
+                onClick={() => void handleLoadOlder()}
+                className="px-2.5 py-1 rounded-md border border-slate-300 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                {loadingOlder ? '加载中...' : '加载更早'}
+              </button>
+            )}
+          </div>
+
+          <div className="p-4 space-y-3 max-h-[520px] overflow-y-auto flex-1">
+            {messages.length === 0 ? (
+              <div className="text-center text-sm text-slate-400 py-12">暂无消息</div>
+            ) : (
+              messages.map((m) => (
+                <div
+                  key={messageKey(m)}
+                  className={`p-3 rounded-lg border text-sm ${
+                    m.isOwn
+                      ? 'bg-indigo-50/60 border-indigo-200 ml-8'
+                      : 'bg-slate-50 border-slate-200 mr-8'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500 mb-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-medium text-slate-800">
+                        {m.senderPlatformUserId}
+                      </span>
+                      {m.isOwn && (
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 text-[11px]">
+                          己方
+                        </span>
+                      )}
+                      {m.isOwn && m.deliveryStatus && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[11px] font-medium ${DELIVERY_BADGE[m.deliveryStatus]}`}
+                        >
+                          {m.deliveryStatus}
+                          {m.failCode ? ` (${m.failCode})` : ''}
+                        </span>
+                      )}
+                    </div>
+                    <span>{new Date(m.sentAt).toLocaleString()}</span>
+                  </div>
+                  <div className="text-slate-900 whitespace-pre-wrap break-words">{m.text}</div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {isAdmin && (
+            <form
+              onSubmit={handleSend}
+              className="p-3 border-t border-slate-200 bg-slate-50 flex items-center gap-2"
+            >
+              <select
+                value={senderAccountId}
+                onChange={(e) => setSenderAccountId(e.target.value)}
+                className="px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-xs font-mono"
+                required
+              >
+                <option value="">选择发送账号</option>
+                {group.members
+                  .filter((m) => m.accountId)
+                  .map((m) => (
+                    <option key={m.accountId!} value={m.accountId!}>
+                      {m.accountId} ({m.role})
+                    </option>
+                  ))}
+              </select>
+              <input
+                type="text"
+                value={messageText}
+                onChange={(e) => setMessageText(e.target.value)}
+                placeholder="输入要发送的消息内容..."
+                className="flex-1 px-3 py-2 border border-slate-300 rounded-lg bg-white text-sm focus:outline-none focus:ring-2 focus:ring-slate-900"
+              />
+              <button
+                type="submit"
+                disabled={sending || !senderAccountId || !messageText.trim()}
+                className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                发送
+              </button>
+            </form>
+          )}
+        </div>
+
+        {/* Right: Members & Recent Agent Runs */}
+        <div className="col-span-4 space-y-6">
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <h2 className="text-sm font-semibold text-slate-900 mb-3">
+              群成员 ({group.members.length})
+            </h2>
+            {group.members.length === 0 ? (
+              <div className="text-xs text-slate-400">暂无成员</div>
+            ) : (
+              <ul className="divide-y divide-slate-100 text-xs">
+                {group.members.map((m) => (
+                  <li key={m.platformUserId} className="py-2 flex items-center justify-between">
+                    <div>
+                      <div className="font-mono font-medium text-slate-800">
+                        {m.accountId ?? m.platformUserId}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-400">{m.platformUserId}</div>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded font-medium ${
+                        m.role === 'creator'
+                          ? 'bg-purple-100 text-purple-700'
+                          : m.role === 'admin'
+                            ? 'bg-indigo-100 text-indigo-700'
+                            : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      {m.role}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <h2 className="text-sm font-semibold text-slate-900 mb-3">
+              最近 Agent Runs ({agentRuns.length})
+            </h2>
+            {agentRuns.length === 0 ? (
+              <div className="text-xs text-slate-400">暂无 Agent 运行记录</div>
+            ) : (
+              <ul className="space-y-2">
+                {agentRuns.map((run) => {
+                  const isBlocked = run.status === 'blocked';
+                  return (
+                    <li key={run.id}>
+                      <Link
+                        to={`/agent-runs/${encodeURIComponent(run.id)}`}
+                        className={`block p-3 rounded-lg border transition-colors ${
+                          isBlocked
+                            ? 'bg-red-50 border-red-400 ring-1 ring-red-300 hover:bg-red-100/70'
+                            : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-xs font-medium text-slate-900 truncate">
+                            {run.id}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                              isBlocked
+                                ? 'bg-red-600 text-white'
+                                : run.status === 'finished'
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : run.status === 'running'
+                                    ? 'bg-blue-100 text-blue-700'
+                                    : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {isBlocked ? 'BLOCKED ⚠' : run.status}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-600 mt-1">
+                          endReason: <span className="font-mono">{run.endReason ?? '—'}</span>
+                        </div>
+                        {run.summary && (
+                          <div className="text-xs text-slate-700 mt-1 line-clamp-2">{run.summary}</div>
+                        )}
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
