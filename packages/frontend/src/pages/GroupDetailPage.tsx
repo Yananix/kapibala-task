@@ -1,5 +1,5 @@
 import type { DeliveryStatus } from '@kapibala/shared';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ApiClientError, apiRequest } from '../api/client';
 import type { AgentRunDto, GroupDto, JobDto, MessageDto, MessagesPageDto } from '../api/types';
@@ -68,7 +68,8 @@ function mergeMessages(existing: MessageDto[], incoming: MessageDto[]): MessageD
 export const GroupDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const groupId = id ?? '';
-  const { isAdmin, subscribeWs } = useAuth();
+  const { isAdmin, wsStatus, subscribeWs } = useAuth();
+  const hadDisconnectRef = useRef(false);
 
   const [group, setGroup] = useState<GroupDto | null>(null);
   const [messages, setMessages] = useState<MessageDto[]>([]);
@@ -76,7 +77,7 @@ export const GroupDetailPage: React.FC = () => {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [agentRuns, setAgentRuns] = useState<AgentRunDto[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState(null as string | null);
 
   // Send message state
   const [senderAccountId, setSenderAccountId] = useState('');
@@ -106,6 +107,16 @@ export const GroupDetailPage: React.FC = () => {
         setNextCursor(page.nextCursor);
         return page.items;
       }
+      // F7: If page.nextCursor exists and the oldest item on this page was not already present in
+      // prev (meaning >50 messages arrived across a gap not covered by WS replay), expose nextCursor
+      // so the「加载更早」button appears and older batches remain reachable!
+      if (page.nextCursor && page.items.length > 0) {
+        const prevKeys = new Set(prev.map(messageKey));
+        const oldestInPage = page.items[page.items.length - 1];
+        if (oldestInPage && !prevKeys.has(messageKey(oldestInPage))) {
+          setNextCursor((cur) => cur ?? page.nextCursor);
+        }
+      }
       return mergeMessages(prev, page.items);
     });
   }, [groupId]);
@@ -123,6 +134,7 @@ export const GroupDetailPage: React.FC = () => {
     setLoading(true);
     setMessages([]);
     setNextCursor(null);
+    hadDisconnectRef.current = false;
     Promise.all([loadGroup(), loadLatestMessages(), loadAgentRuns()])
       .then(() => {
         if (active) setError(null);
@@ -140,18 +152,55 @@ export const GroupDetailPage: React.FC = () => {
     };
   }, [loadGroup, loadLatestMessages, loadAgentRuns]);
 
-  // Real-time WS updates
+  // Refresh group/runs and ensure pagination cursor after WS reconnect
+  useEffect(() => {
+    if (wsStatus !== 'connected') {
+      if (!loading) {
+        hadDisconnectRef.current = true;
+      }
+      return;
+    }
+    if (hadDisconnectRef.current) {
+      hadDisconnectRef.current = false;
+      void loadGroup();
+      void loadAgentRuns();
+      void loadLatestMessages();
+    }
+  }, [wsStatus, loading, loadGroup, loadAgentRuns, loadLatestMessages]);
+
+  // Real-time WS updates (including full MessageDto replay via sinceSeq on reconnect)
   useEffect(() => {
     return subscribeWs((frame) => {
-      const payload = frame.payload as { groupId?: string };
-      if (frame.type === 'message' && (!payload.groupId || payload.groupId === groupId)) {
-        void loadLatestMessages();
-      } else if (frame.type === 'agent_run' && (!payload.groupId || payload.groupId === groupId)) {
+      const payload = frame.payload as Record<string, unknown>;
+      const evGroupId = typeof payload.groupId === 'string' ? payload.groupId : undefined;
+      if (frame.type === 'message' && (!evGroupId || evGroupId === groupId)) {
+        // F7: Directly merge full MessageDto from WS event / sinceSeq replay so >50 burst messages
+        // and backdated messages are never dropped by the 50-row HTTP page limit!
+        if (typeof payload.text === 'string' && typeof payload.sentAt === 'string') {
+          const dto: MessageDto = {
+            msgId: typeof payload.msgId === 'string' ? payload.msgId : null,
+            clientMsgId: typeof payload.clientMsgId === 'string' ? payload.clientMsgId : null,
+            senderPlatformUserId:
+              typeof payload.senderPlatformUserId === 'string' ? payload.senderPlatformUserId : '',
+            isOwn: Boolean(payload.isOwn),
+            text: payload.text,
+            sentAt: payload.sentAt,
+            deliveryStatus:
+              typeof payload.deliveryStatus === 'string'
+                ? (payload.deliveryStatus as DeliveryStatus)
+                : null,
+            failCode: typeof payload.failCode === 'string' ? payload.failCode : null,
+          };
+          setMessages((prev) => mergeMessages(prev, [dto]));
+        } else {
+          void loadLatestMessages();
+        }
+      } else if (frame.type === 'agent_run' && (!evGroupId || evGroupId === groupId)) {
         void loadAgentRuns();
         void loadGroup();
       } else if (
         frame.type === 'account_terminal' ||
-        (frame.type === 'sequence_run' && payload.groupId === groupId)
+        (frame.type === 'sequence_run' && evGroupId === groupId)
       ) {
         void loadGroup();
       }

@@ -77,6 +77,32 @@ function toDto(row: MessageRow): MessageDto {
   };
 }
 
+function buildMessageWsPayload(
+  groupId: string,
+  row: {
+    msg_id: string | null;
+    client_msg_id: string | null;
+    sender_platform_user_id: string;
+    is_own: boolean;
+    text: string;
+    sent_at: Date | string;
+    delivery_status: DeliveryStatus | null;
+    fail_code: string | null;
+  },
+): Record<string, unknown> {
+  return {
+    groupId,
+    msgId: row.msg_id,
+    clientMsgId: row.client_msg_id,
+    senderPlatformUserId: row.sender_platform_user_id,
+    isOwn: row.is_own,
+    text: row.text,
+    sentAt: typeof row.sent_at === 'string' ? row.sent_at : row.sent_at.toISOString(),
+    deliveryStatus: row.is_own ? row.delivery_status : null,
+    failCode: row.is_own ? row.fail_code : null,
+  };
+}
+
 export interface InboundMessageResult {
   inserted: boolean;
   groupId?: string;
@@ -196,22 +222,31 @@ export class MessageService {
       );
     }
 
-    await client.query(
+    const senderPlatformUserId = acc.platform_user_id ?? member.platform_user_id;
+    const ins = await client.query<{ sent_at: Date }>(
       `INSERT INTO messages (
          group_id, client_msg_id, sender_account_id, sender_platform_user_id,
          is_own, text, sent_at, delivery_status
        )
-       VALUES ($1, $2, $3, $4, TRUE, $5, NOW(), 'queued')`,
-      [groupId, clientMsgId, accountId, acc.platform_user_id ?? member.platform_user_id, text],
+       VALUES ($1, $2, $3, $4, TRUE, $5, NOW(), 'queued')
+       RETURNING sent_at`,
+      [groupId, clientMsgId, accountId, senderPlatformUserId, text],
     );
 
-    const ev = await recordEvent(client, 'message', {
-      groupId,
-      msgId: null,
-      clientMsgId,
-      isOwn: true,
-      deliveryStatus: 'queued',
-    });
+    const ev = await recordEvent(
+      client,
+      'message',
+      buildMessageWsPayload(groupId, {
+        msg_id: null,
+        client_msg_id: clientMsgId,
+        sender_platform_user_id: senderPlatformUserId,
+        is_own: true,
+        text,
+        sent_at: ins.rows[0].sent_at,
+        delivery_status: 'queued',
+        fail_code: null,
+      }),
+    );
 
     return { clientMsgId, ev };
   }
@@ -401,14 +436,24 @@ export class MessageService {
     deliveryStatus: DeliveryStatus,
     msgId: string | null = null,
   ): Promise<void> {
-    const ev = await this.eventBus.recordAndPublish(this.pool, 'message', {
-      groupId,
-      msgId,
-      clientMsgId,
-      isOwn: true,
-      deliveryStatus,
-    });
-    void ev;
+    const cur = await this.pool.query<MessageRow>(
+      `SELECT id, group_id, msg_id, client_msg_id, sender_account_id, sender_platform_user_id,
+              is_own, text, sent_at, delivery_status, fail_code
+       FROM messages
+       WHERE client_msg_id = $1`,
+      [clientMsgId],
+    );
+    const row = cur.rows[0];
+    const payload = row
+      ? buildMessageWsPayload(groupId, row)
+      : {
+          groupId,
+          msgId,
+          clientMsgId,
+          isOwn: true,
+          deliveryStatus,
+        };
+    await this.eventBus.recordAndPublish(this.pool, 'message', payload);
   }
 
   private async dispatchOne(row: {
@@ -687,7 +732,16 @@ export class MessageService {
     );
     const echoMediaUrl = echoRes.rows[0]?.media_url ?? null;
 
-    await client.query(
+    const updSent = await client.query<{
+      msg_id: string | null;
+      client_msg_id: string | null;
+      sender_platform_user_id: string;
+      is_own: boolean;
+      text: string;
+      sent_at: Date;
+      delivery_status: DeliveryStatus | null;
+      fail_code: string | null;
+    }>(
       `UPDATE messages
        SET msg_id = $2,
            sent_at = $3::timestamptz,
@@ -697,17 +751,16 @@ export class MessageService {
            first_timeout_at = NULL,
            media_url = COALESCE(media_url, $4),
            updated_at = NOW()
-       WHERE id = $1`,
+       WHERE id = $1
+       RETURNING msg_id, client_msg_id, sender_platform_user_id, is_own, text, sent_at, delivery_status, fail_code`,
       [row.id, msgId, sentAt, echoMediaUrl],
     );
 
-    const ev = await recordEvent(client, 'message', {
-      groupId: row.group_id,
-      msgId,
-      clientMsgId,
-      isOwn: true,
-      deliveryStatus: 'sent',
-    });
+    const ev = await recordEvent(
+      client,
+      'message',
+      buildMessageWsPayload(row.group_id, updSent.rows[0]),
+    );
     return { groupId: row.group_id, ev };
   }
 
@@ -741,25 +794,31 @@ export class MessageService {
     params: { clientMsgId: string; code: string },
   ): Promise<{ groupId: string; senderAccountId: string | null; events: WsEventFrame[] } | null> {
     const { clientMsgId, code } = params;
-    const res = await client.query<{ id: string; group_id: string; sender_account_id: string | null }>(
+    const res = await client.query<{
+      id: string;
+      group_id: string;
+      sender_account_id: string | null;
+      msg_id: string | null;
+      client_msg_id: string | null;
+      sender_platform_user_id: string;
+      is_own: boolean;
+      text: string;
+      sent_at: Date;
+      delivery_status: DeliveryStatus | null;
+      fail_code: string | null;
+    }>(
       `UPDATE messages
        SET delivery_status = 'failed', fail_code = $2, timeout_at = NULL, updated_at = NOW()
        WHERE client_msg_id = $1
          AND delivery_status NOT IN ('sent', 'cancelled')
-       RETURNING id, group_id, sender_account_id`,
+       RETURNING id, group_id, sender_account_id, msg_id, client_msg_id, sender_platform_user_id, is_own, text, sent_at, delivery_status, fail_code`,
       [clientMsgId, code],
     );
     const row = res.rows[0];
     if (!row) return null;
 
     const events: WsEventFrame[] = [
-      await recordEvent(client, 'message', {
-        groupId: row.group_id,
-        msgId: null,
-        clientMsgId,
-        isOwn: true,
-        deliveryStatus: 'failed',
-      }),
+      await recordEvent(client, 'message', buildMessageWsPayload(row.group_id, row)),
     ];
 
     if (code === 'GROUP_WRITE_FORBIDDEN') {
@@ -835,25 +894,33 @@ export class MessageService {
 
     if (isOwn) {
       // F1: Insert as standalone own message (never hijack an unrelated queued row by text!)
-      const insOwn = await client.query<{ id: string }>(
+      const insOwn = await client.query<{ id: string; sent_at: Date }>(
         `INSERT INTO messages (
            group_id, msg_id, sender_account_id, sender_platform_user_id,
            is_own, text, sent_at, delivery_status, media_url
          )
          VALUES ($1, $2, $3, $4, TRUE, $5, $6::timestamptz, 'sent', $7)
          ON CONFLICT (group_id, msg_id) WHERE msg_id IS NOT NULL DO NOTHING
-         RETURNING id`,
+         RETURNING id, sent_at`,
         [group.id, msgId, ownAccountId, senderPlatformUserId, text, sentAt, mediaUrl ?? null],
       );
       if (insOwn.rowCount === 0) {
         return { inserted: false, events: [] };
       }
-      const ev = await recordEvent(client, 'message', {
-        groupId: group.id,
-        msgId,
-        isOwn: true,
-        deliveryStatus: 'sent',
-      });
+      const ev = await recordEvent(
+        client,
+        'message',
+        buildMessageWsPayload(group.id, {
+          msg_id: msgId,
+          client_msg_id: null,
+          sender_platform_user_id: senderPlatformUserId,
+          is_own: true,
+          text,
+          sent_at: insOwn.rows[0].sent_at,
+          delivery_status: 'sent',
+          fail_code: null,
+        }),
+      );
       return {
         inserted: true,
         groupId: group.id,
@@ -868,14 +935,14 @@ export class MessageService {
     }
 
     // External user message
-    const insExt = await client.query<{ id: string }>(
+    const insExt = await client.query<{ id: string; sent_at: Date }>(
       `INSERT INTO messages (
          group_id, msg_id, sender_account_id, sender_platform_user_id,
          is_own, text, sent_at, delivery_status, media_url
        )
        VALUES ($1, $2, NULL, $3, FALSE, $4, $5::timestamptz, NULL, $6)
        ON CONFLICT (group_id, msg_id) WHERE msg_id IS NOT NULL DO NOTHING
-       RETURNING id`,
+       RETURNING id, sent_at`,
       [group.id, msgId, senderPlatformUserId, text, sentAt, mediaUrl ?? null],
     );
     if (insExt.rowCount === 0) {
@@ -892,11 +959,20 @@ export class MessageService {
       );
     }
 
-    const ev = await recordEvent(client, 'message', {
-      groupId: group.id,
-      msgId,
-      isOwn: false,
-    });
+    const ev = await recordEvent(
+      client,
+      'message',
+      buildMessageWsPayload(group.id, {
+        msg_id: msgId,
+        client_msg_id: null,
+        sender_platform_user_id: senderPlatformUserId,
+        is_own: false,
+        text,
+        sent_at: insExt.rows[0].sent_at,
+        delivery_status: null,
+        fail_code: null,
+      }),
+    );
     return {
       inserted: true,
       groupId: group.id,

@@ -742,4 +742,281 @@ describe('Technical Review Fixes (F1-F12)', () => {
       await app.close();
     }
   });
+
+  it('Round 2 F3: immediate restart while dead-owner lease is still unexpired auto-recovers once lease expires (without second restart)', async () => {
+    const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl, AGENT_URL: agentUrl });
+    // Seed online accounts BEFORE starting the restarted instance
+    const setupApp = await buildApp({ config, pool, startBackgroundWorkers: false });
+    let adminToken = '';
+    try {
+      const login = await loginAdmin(setupApp);
+      adminToken = login.accessToken;
+      await setupApp.inject({
+        method: 'POST',
+        url: '/api/accounts/acc-1/connect',
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      await setupApp.inject({
+        method: 'POST',
+        url: '/api/accounts/acc-2/connect',
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+    } finally {
+      await setupApp.close();
+    }
+
+    // Seed a create_group job owned by a killed instance whose lease has NOT expired yet (expires in 1.5s)
+    const jobId = randomUUID();
+    await pool.query(
+      `INSERT INTO jobs (id, type, status, payload, state, lease_owner, lease_until)
+       VALUES ($1, 'create_group', 'running', $2::jsonb, '{}'::jsonb, 'dead-instance', NOW() + INTERVAL '1500 milliseconds')`,
+      [jobId, JSON.stringify({ creatorAccountId: 'acc-1', memberAccountIds: ['acc-2'] })],
+    );
+
+    // Boot single replacement instance immediately (at boot t=0, lease is still active!)
+    const restartedApp = await buildApp({ config, pool, startBackgroundWorkers: true });
+    try {
+      // Without restarting again, wait for lease expiry + automatic periodic lease reclamation
+      const finishedJob = await waitFor(async () => {
+        const j = await restartedApp.groupService.getJob(jobId);
+        return j.status === 'finished' ? j : false;
+      }, 6000);
+      expect(finishedJob.status).toBe('finished');
+      expect(finishedJob.groupId).toBeTruthy();
+    } finally {
+      await restartedApp.close();
+    }
+  });
+
+  it('Round 2 F9: cross-instance WebSocket push delivers events written by Instance B to socket on Instance A', async () => {
+    const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl, AGENT_URL: agentUrl });
+    const appA = await buildApp({ config, pool, startBackgroundWorkers: false });
+    const appB = await buildApp({ config, pool, startBackgroundWorkers: false });
+    await appA.listen({ port: 0, host: '127.0.0.1' });
+    const portA = (appA.server.address() as AddressInfo).port;
+
+    try {
+      const { accessToken } = await loginAdmin(appA);
+      const wsOnA = new WebSocket(`ws://127.0.0.1:${portA}/ws`);
+      const received: Array<{ seq: number; type: string; payload: Record<string, unknown> }> = [];
+
+      await new Promise<void>((resolve, reject) => {
+        wsOnA.on('open', () => {
+          wsOnA.send(JSON.stringify({ type: 'auth', accessToken }));
+        });
+        wsOnA.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString('utf8')) as {
+            seq?: number;
+            type: string;
+            success?: boolean;
+            payload?: Record<string, unknown>;
+          };
+          if (msg.type === 'auth' && msg.success) {
+            resolve();
+            return;
+          }
+          if (typeof msg.seq === 'number') {
+            received.push({ seq: msg.seq, type: msg.type, payload: msg.payload ?? {} });
+          }
+        });
+        wsOnA.on('error', reject);
+      });
+
+      // Perform mutation on Instance B (separate in-memory EventBus!)
+      const resB = await appB.inject({
+        method: 'POST',
+        url: '/api/accounts/acc-1/connect',
+        headers: { authorization: `Bearer ${accessToken}` },
+      });
+      expect(resB.statusCode).toBe(200);
+
+      // Socket connected to Instance A must receive the event within < 1.5s WITHOUT reconnecting!
+      await waitFor(
+        async () =>
+          received.some(
+            (f) => f.type === 'account_status_changed' && f.payload.accountId === 'acc-1',
+          )
+            ? true
+            : false,
+        2000,
+      );
+      wsOnA.close();
+    } finally {
+      await appB.close();
+      await appA.close();
+    }
+  });
+
+  it('Round 2 F7: 57 messages (56 burst + 1 backdated 2024) during WS outage replay full MessageDto with zero loss', async () => {
+    const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl, AGENT_URL: agentUrl });
+    const app = await buildApp({ config, pool, startBackgroundWorkers: false });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = (app.server.address() as AddressInfo).port;
+
+    try {
+      const { accessToken } = await loginAdmin(app);
+      const groupId = randomUUID();
+      await pool.query(
+        `INSERT INTO groups (id, gateway_group_id, status, creator_account_id)
+         VALUES ($1, 'gw-r2-f7', 'active', 'acc-1')`,
+        [groupId],
+      );
+
+      // Marker message before disconnect
+      await app.sseConsumer.handleEventSafely({
+        eventId: 1,
+        type: 'message',
+        data: {
+          groupId: 'gw-r2-f7',
+          msgId: 'marker-0',
+          senderPlatformUserId: 'ext-u',
+          text: 'marker before disconnect',
+          sentAt: '2026-12-02T09:00:00.000Z',
+        },
+      });
+      const seqRes = await pool.query<{ max_seq: string }>(
+        'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM system_events',
+      );
+      const markerSeq = Number(seqRes.rows[0]?.max_seq ?? 0);
+
+      // Simulate WS disconnect while 56 recent messages + 1 backdated 2024 message arrive
+      for (let i = 0; i < 56; i += 1) {
+        const idx = String(i).padStart(2, '0');
+        await app.sseConsumer.handleEventSafely({
+          eventId: 2 + i,
+          type: 'message',
+          data: {
+            groupId: 'gw-r2-f7',
+            msgId: `burst-${idx}`,
+            senderPlatformUserId: 'ext-u',
+            text: `batch message ${idx}`,
+            sentAt: new Date(Date.UTC(2026, 11, 2, 9, 1, i)).toISOString(),
+          },
+        });
+      }
+      await app.sseConsumer.handleEventSafely({
+        eventId: 99,
+        type: 'message',
+        data: {
+          groupId: 'gw-r2-f7',
+          msgId: 'backdated-2024',
+          senderPlatformUserId: 'ext-u',
+          text: 'from 2024',
+          sentAt: '2024-05-01T00:00:00.000Z',
+        },
+      });
+
+      // Reconnect WS with sinceSeq = markerSeq
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      const replayedMsgIds: string[] = [];
+      await new Promise<void>((resolve, reject) => {
+        ws.on('open', () => {
+          ws.send(JSON.stringify({ type: 'auth', accessToken, sinceSeq: markerSeq }));
+        });
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString('utf8')) as {
+            type: string;
+            success?: boolean;
+            payload?: { msgId?: string; text?: string; sentAt?: string };
+          };
+          if (msg.type === 'auth' && msg.success) {
+            resolve();
+            return;
+          }
+          if (msg.type === 'message' && msg.payload?.msgId && typeof msg.payload.text === 'string') {
+            replayedMsgIds.push(msg.payload.msgId);
+          }
+        });
+        ws.on('error', reject);
+      });
+
+      await waitFor(async () => (replayedMsgIds.length >= 57 ? true : false), 3000);
+      expect(replayedMsgIds).toHaveLength(57);
+      expect(replayedMsgIds).toContain('burst-00');
+      expect(replayedMsgIds).toContain('burst-05');
+      expect(replayedMsgIds).toContain('burst-55');
+      expect(replayedMsgIds).toContain('backdated-2024');
+      ws.close();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('Round 2 F5: kick_user recovery refuses to re-invoke gateway kick when member lookup fails', async () => {
+    const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl, AGENT_URL: agentUrl });
+    const app = await buildApp({ config, pool, startBackgroundWorkers: false });
+    try {
+      const { accessToken } = await loginAdmin(app);
+      await app.inject({
+        method: 'POST',
+        url: '/api/accounts/acc-1/connect',
+        headers: { authorization: `Bearer ${accessToken}` },
+      });
+      const gwGroup = await app.gatewayClient.createGroup('acc-1');
+      const groupId = randomUUID();
+      await pool.query(
+        `INSERT INTO groups (id, gateway_group_id, status, creator_account_id, agent_enabled, auto_kick_enabled)
+         VALUES ($1, $2, 'active', 'acc-1', TRUE, TRUE)`,
+        [groupId, gwGroup.groupId],
+      );
+      await pool.query(
+        `INSERT INTO group_members (group_id, platform_user_id, account_id, role)
+         VALUES ($1, 'plat_acc-1', 'acc-1', 'creator')`,
+        [groupId],
+      );
+
+      const runId = randomUUID();
+      await pool.query(
+        `INSERT INTO agent_runs (id, group_id, status, messages_history)
+         VALUES ($1, $2, 'running', $3::jsonb)`,
+        [
+          runId,
+          groupId,
+          JSON.stringify([
+            { role: 'user', content: [{ type: 'text', text: JSON.stringify({ groupId, triggerMessages: [] }) }] },
+          ]),
+        ],
+      );
+      // Pre-existing write-ahead 'pending' kick_user intent (crash occurred right after kick succeeded)
+      await pool.query(
+        `INSERT INTO agent_tool_executions (run_id, tool_use_id, tool_name, status, result_content, is_error, audit_verdict)
+         VALUES ($1, 'tc-kick-1', 'kick_user', 'pending', '{}', FALSE, 'pass')`,
+        [runId],
+      );
+
+      mockAgent.setDefaultTurnScript([
+        {
+          kind: 'tool_use',
+          id: 'tc-kick-1',
+          name: 'kick_user',
+          input: { platform_user_id: 'ext-spammer', reason: 'spam' },
+        },
+        { kind: 'end_turn', text: 'stopped safely' },
+      ]);
+
+      // Simulate member lookup failing on recovery while kickMember would have been reachable
+      vi.spyOn(app.gatewayClient, 'getGroupMembers').mockRejectedValue(
+        new GatewayError(503, 'SERVICE_UNAVAILABLE', 'Member query temporarily unavailable'),
+      );
+      const kickSpy = vi.spyOn(app.gatewayClient, 'kickMember');
+
+      await app.agentService.resumeRunningRuns();
+      await waitFor(async () => {
+        const r = await pool.query<{ status: string }>('SELECT status FROM agent_runs WHERE id = $1', [runId]);
+        return r.rows[0]?.status === 'finished' ? true : false;
+      });
+
+      // Must NEVER blindly re-invoke kickMember when prior outcome cannot be verified!
+      expect(kickSpy).toHaveBeenCalledTimes(0);
+
+      // Pending record stays 'pending' so future verification still guards against duplicate kicks
+      const execRow = await pool.query<{ status: string }>(
+        'SELECT status FROM agent_tool_executions WHERE run_id = $1 AND tool_use_id = $2',
+        [runId, 'tc-kick-1'],
+      );
+      expect(execRow.rows[0]?.status).toBe('pending');
+    } finally {
+      await app.close();
+    }
+  });
 });

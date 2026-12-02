@@ -63,7 +63,10 @@ export class GroupService {
   private readonly sseConsumer: GatewaySseConsumer;
   private readonly joinTimeoutMs: number;
   private readonly instanceId = `inst_${randomUUID()}`;
+  private readonly activeJobIds = new Set<string>();
   private readonly activeJobPromises = new Set<Promise<void>>();
+  private leasePoller: NodeJS.Timeout | null = null;
+  private stopped = false;
   private activeAgentRunLookup?: (groupId: string) => Promise<string | null>;
 
   constructor(options: {
@@ -82,21 +85,60 @@ export class GroupService {
     this.activeAgentRunLookup = fn;
   }
 
+  startLeasePoller(intervalMs = 1000): void {
+    if (this.leasePoller) return;
+    this.stopped = false;
+    void this.resumeRunningJobs().catch(() => {});
+    this.leasePoller = setInterval(() => {
+      void this.tickJobLeases().catch(() => {});
+    }, intervalMs);
+  }
+
+  stopLeasePoller(): void {
+    this.stopped = true;
+    if (this.leasePoller) {
+      clearInterval(this.leasePoller);
+      this.leasePoller = null;
+    }
+  }
+
+  private async tickJobLeases(): Promise<void> {
+    if (this.stopped) return;
+    const activeIds = Array.from(this.activeJobIds);
+    if (activeIds.length > 0) {
+      await this.pool
+        .query(
+          `UPDATE jobs
+           SET lease_until = NOW() + INTERVAL '5 seconds', updated_at = NOW()
+           WHERE id = ANY($1::text[]) AND status = 'running' AND lease_owner = $2`,
+          [activeIds, this.instanceId],
+        )
+        .catch(() => {});
+    }
+    await this.resumeRunningJobs();
+  }
+
   async waitForIdleJobs(): Promise<void> {
+    this.stopLeasePoller();
     await Promise.allSettled(Array.from(this.activeJobPromises));
   }
 
-  private trackJob(promise: Promise<void>): void {
+  private trackJob(jobId: string, promise: Promise<void>): void {
+    this.activeJobIds.add(jobId);
     this.activeJobPromises.add(promise);
     void promise.finally(() => {
+      this.activeJobIds.delete(jobId);
       this.activeJobPromises.delete(promise);
     });
   }
 
   /**
-   * F3: Reclaims and resumes any `running` create_group or leave_all jobs after restart.
+   * F3: Reclaims and resumes any `running` create_group or leave_all jobs whose lease is
+   * unclaimed or expired (called both at boot and periodically via startLeasePoller).
    */
   async resumeRunningJobs(): Promise<void> {
+    if (this.stopped) return;
+    const activeIds = Array.from(this.activeJobIds);
     const res = await this.pool.query<{
       id: string;
       type: 'create_group' | 'leave_all';
@@ -106,15 +148,17 @@ export class GroupService {
     }>(
       `UPDATE jobs
        SET lease_owner = $1,
-           lease_until = NOW() + INTERVAL '30 seconds',
+           lease_until = NOW() + INTERVAL '5 seconds',
            updated_at = NOW()
        WHERE status = 'running'
+         AND NOT (id = ANY($2::text[]))
          AND (lease_until IS NULL OR lease_until <= NOW() OR lease_owner = $1)
        RETURNING id, type, payload, state, group_id`,
-      [this.instanceId],
+      [this.instanceId, activeIds],
     );
 
     for (const row of res.rows) {
+      if (this.activeJobIds.has(row.id)) continue;
       if (row.type === 'create_group') {
         const creatorAccountId = String(row.payload.creatorAccountId ?? '');
         const memberAccountIds = Array.isArray(row.payload.memberAccountIds)
@@ -135,7 +179,7 @@ export class GroupService {
           accMap,
           row.state ?? {},
         );
-        this.trackJob(task);
+        this.trackJob(row.id, task);
       } else if (row.type === 'leave_all') {
         const gid = row.group_id ?? String(row.payload.groupId ?? '');
         const groupRes = await this.pool.query<GroupRow>(
@@ -145,7 +189,7 @@ export class GroupService {
         );
         if (groupRes.rows[0]) {
           const task = this.executeLeaveAllJob(row.id, groupRes.rows[0]);
-          this.trackJob(task);
+          this.trackJob(row.id, task);
         } else {
           await this.pool.query(
             `UPDATE jobs SET status = 'failed', errors = $2::jsonb, lease_owner = NULL, lease_until = NULL, updated_at = NOW() WHERE id = $1`,
@@ -296,12 +340,12 @@ export class GroupService {
     const jobId = `job_${randomUUID()}`;
     await this.pool.query(
       `INSERT INTO jobs (id, type, status, payload, state, errors, lease_owner, lease_until)
-       VALUES ($1, 'create_group', 'running', $2::jsonb, '{}'::jsonb, '[]'::jsonb, $3, NOW() + INTERVAL '30 seconds')`,
+       VALUES ($1, 'create_group', 'running', $2::jsonb, '{}'::jsonb, '[]'::jsonb, $3, NOW() + INTERVAL '5 seconds')`,
       [jobId, JSON.stringify({ creatorAccountId, memberAccountIds: uniqueMembers }), this.instanceId],
     );
 
     const task = this.executeCreateGroupJob(jobId, creatorAccountId, uniqueMembers, accMap, {});
-    this.trackJob(task);
+    this.trackJob(jobId, task);
 
     return { jobId };
   }
@@ -311,7 +355,7 @@ export class GroupService {
       `UPDATE jobs
        SET state = $2::jsonb,
            group_id = COALESCE($3, group_id),
-           lease_until = NOW() + INTERVAL '30 seconds',
+           lease_until = NOW() + INTERVAL '5 seconds',
            updated_at = NOW()
        WHERE id = $1`,
       [jobId, JSON.stringify(state), groupId ?? null],
@@ -590,7 +634,7 @@ export class GroupService {
     try {
       await this.pool.query(
         `INSERT INTO jobs (id, type, status, payload, state, errors, group_id, lease_owner, lease_until)
-         VALUES ($1, 'leave_all', 'running', $2::jsonb, '{}'::jsonb, '[]'::jsonb, $3, $4, NOW() + INTERVAL '30 seconds')`,
+         VALUES ($1, 'leave_all', 'running', $2::jsonb, '{}'::jsonb, '[]'::jsonb, $3, $4, NOW() + INTERVAL '5 seconds')`,
         [jobId, JSON.stringify({ groupId }), groupId, this.instanceId],
       );
     } catch (err) {
@@ -606,7 +650,7 @@ export class GroupService {
     }
 
     const task = this.executeLeaveAllJob(jobId, group);
-    this.trackJob(task);
+    this.trackJob(jobId, task);
 
     return { jobId };
   }

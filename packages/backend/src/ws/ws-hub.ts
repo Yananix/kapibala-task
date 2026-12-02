@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { WsEventFrame } from '@kapibala/shared';
+import type { WsEventFrame, WsEventType } from '@kapibala/shared';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -34,6 +34,15 @@ export function registerWebSocketServer(options: {
   const { app, pool, authService, eventBus } = options;
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Set<ClientState>();
+  let dbHighWaterSeq: number | null = null;
+  let pollingEvents = false;
+
+  async function getMaxSeq(): Promise<number> {
+    const res = await pool.query<{ max_seq: string }>(
+      'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM system_events',
+    );
+    return Number(res.rows[0]?.max_seq ?? 0);
+  }
 
   function sendJson(ws: WebSocket, data: unknown): void {
     if (ws.readyState === WebSocket.OPEN) {
@@ -73,6 +82,54 @@ export function registerWebSocketServer(options: {
       deliverToClient(state, frame);
     }
   });
+
+  // F9: Cross-instance & out-of-order commit poller from persistent `system_events`
+  const eventPollTimer = setInterval(async () => {
+    if (pollingEvents) return;
+    let hasAuthenticated = false;
+    for (const c of clients) {
+      if (c.authenticated) {
+        hasAuthenticated = true;
+        break;
+      }
+    }
+    if (!hasAuthenticated) return;
+
+    pollingEvents = true;
+    try {
+      if (dbHighWaterSeq === null) {
+        dbHighWaterSeq = await getMaxSeq();
+      }
+      const lookbackFloor = Math.max(0, dbHighWaterSeq - 100);
+      const res = await pool.query<{
+        seq: string;
+        type: WsEventType;
+        payload: Record<string, unknown>;
+      }>(
+        `SELECT seq, type, payload
+         FROM system_events
+         WHERE seq > $1
+            OR (seq > $2 AND created_at >= NOW() - INTERVAL '3 seconds')
+         ORDER BY seq ASC
+         LIMIT 500`,
+        [dbHighWaterSeq, lookbackFloor],
+      );
+      for (const row of res.rows) {
+        const seq = Number(row.seq);
+        if (seq > dbHighWaterSeq) {
+          dbHighWaterSeq = seq;
+        }
+        const frame: WsEventFrame = { seq, type: row.type, payload: row.payload };
+        for (const state of clients) {
+          deliverToClient(state, frame);
+        }
+      }
+    } catch {
+      // Ignore transient DB errors during periodic event poll
+    } finally {
+      pollingEvents = false;
+    }
+  }, 150);
 
   // F12: Immediately terminate WS connections belonging to a revoked/logged-out session
   const unsubscribeRevoked = authService.onSessionRevoked((revokedSessionId) => {
@@ -173,6 +230,19 @@ export function registerWebSocketServer(options: {
       state.sessionId = authUser.sessionId;
       state.expMs = authUser.expMs;
 
+      let currentSeq = 0;
+      try {
+        currentSeq = await getMaxSeq();
+        if (dbHighWaterSeq === null) {
+          dbHighWaterSeq =
+            parsed.data.sinceSeq !== undefined
+              ? Math.min(parsed.data.sinceSeq, currentSeq)
+              : currentSeq;
+        }
+      } catch {
+        // Fallback if max_seq lookup fails
+      }
+
       if (parsed.data.sinceSeq !== undefined) {
         state.replaying = true;
         sendJson(ws, { type: 'auth', success: true });
@@ -220,6 +290,7 @@ export function registerWebSocketServer(options: {
   app.server.on('upgrade', onUpgrade);
 
   app.addHook('onClose', async () => {
+    clearInterval(eventPollTimer);
     clearInterval(sessionCheckTimer);
     unsubscribeRevoked();
     unsubscribeBus();

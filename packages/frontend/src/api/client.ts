@@ -59,20 +59,30 @@ export function setOnAuthLost(cb: (() => void) | null): void {
 }
 
 /**
- * Single-flight refresh: multiple concurrent 401 responses share one POST /api/auth/refresh call.
+ * Single-flight refresh across both concurrent in-tab requests AND sibling tabs (via Web Locks API +
+ * BroadcastChannel) so two tabs restoring/refreshing simultaneously never double-rotate the cookie.
  */
 export async function refreshAccessToken(): Promise<string | null> {
   if (inFlightRefresh) {
     return inFlightRefresh;
   }
 
-  inFlightRefresh = (async () => {
+  const tokenBeforeRefresh = accessToken;
+
+  const doRefresh = async (): Promise<string | null> => {
+    // If a sibling tab already refreshed and broadcast a newer token while we waited for the lock, reuse it!
+    if (accessToken && accessToken !== tokenBeforeRefresh) {
+      return accessToken;
+    }
     try {
       const res = await fetch('/api/auth/refresh', {
         method: 'POST',
         credentials: 'include',
       });
       if (!res.ok) {
+        if (accessToken && accessToken !== tokenBeforeRefresh) {
+          return accessToken;
+        }
         accessToken = null;
         broadcastToken(null);
         return null;
@@ -90,6 +100,15 @@ export async function refreshAccessToken(): Promise<string | null> {
       accessToken = null;
       broadcastToken(null);
       return null;
+    }
+  };
+
+  inFlightRefresh = (async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+        return await navigator.locks.request('kapibala-auth-refresh', doRefresh);
+      }
+      return await doRefresh();
     } finally {
       inFlightRefresh = null;
     }

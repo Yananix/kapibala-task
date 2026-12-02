@@ -240,11 +240,27 @@ export class AgentService {
     this.sendWaitMs = options.sendWaitMs ?? 5_000;
   }
 
-  startLeasePoller(intervalMs = 1500): void {
+  startLeasePoller(intervalMs = 1000): void {
     if (this.leasePoller) return;
     this.leasePoller = setInterval(() => {
-      void this.resumeRunningRuns().catch(() => {});
+      void this.tickAgentLeases().catch(() => {});
     }, intervalMs);
+  }
+
+  private async tickAgentLeases(): Promise<void> {
+    if (this.stopped) return;
+    const activeIds = Array.from(this.activeRunIds);
+    if (activeIds.length > 0) {
+      await this.pool
+        .query(
+          `UPDATE agent_runs
+           SET lease_until = NOW() + INTERVAL '5 seconds', updated_at = NOW()
+           WHERE id = ANY($1::text[]) AND status = 'running' AND lease_owner = $2`,
+          [activeIds, this.instanceId],
+        )
+        .catch(() => {});
+    }
+    await this.resumeRunningRuns();
   }
 
   async stop(): Promise<void> {
@@ -470,7 +486,7 @@ export class AgentService {
 
         await client.query(
           `INSERT INTO agent_runs (id, group_id, status, messages_history, lease_owner, lease_until)
-           VALUES ($1, $2, 'running', $3::jsonb, $4, NOW() + INTERVAL '30 seconds')`,
+           VALUES ($1, $2, 'running', $3::jsonb, $4, NOW() + INTERVAL '5 seconds')`,
           [runId, groupId, JSON.stringify(initialHistory), this.instanceId],
         );
 
@@ -508,7 +524,7 @@ export class AgentService {
     if (this.activeRunIds.has(runId) || this.stopped) return;
     const claimed = await this.pool.query<{ id: string }>(
       `UPDATE agent_runs
-       SET lease_owner = $2, lease_until = NOW() + INTERVAL '30 seconds', updated_at = NOW()
+       SET lease_owner = $2, lease_until = NOW() + INTERVAL '5 seconds', updated_at = NOW()
        WHERE id = $1
          AND status = 'running'
          AND (lease_until IS NULL OR lease_until <= NOW() OR lease_owner = $2)
@@ -618,7 +634,7 @@ export class AgentService {
                used_tool_use_ids = $6::jsonb,
                repeated_get_recent_count = $7,
                last_get_recent_limit = $8,
-               lease_until = NOW() + INTERVAL '30 seconds',
+               lease_until = NOW() + INTERVAL '5 seconds',
                updated_at = NOW()
            WHERE id = $1`,
           [
@@ -1753,28 +1769,58 @@ export class AgentService {
       };
     }
 
-    if (prior.rows[0]?.status === 'pending' && grp.gatewayGroupId) {
-      // Recovering a crash during kick_user: verify with gateway member list BEFORE retrying!
-      try {
-        const members = await this.gateway.getGroupMembers(grp.gatewayGroupId);
-        const stillThere = members.some((m) => m.platformUserId === platformUserId);
-        if (!stillThere) {
-          const content = JSON.stringify({ kicked: true });
-          await this.pool.query(
-            `UPDATE agent_tool_executions
-             SET status = 'completed', result_content = $3, is_error = FALSE, error_code = NULL
-             WHERE run_id = $1 AND tool_use_id = $2`,
-            [runId, toolUseId, content],
-          );
-          await this.pool.query(
-            'DELETE FROM group_members WHERE group_id = $1 AND platform_user_id = $2',
-            [groupId, platformUserId],
-          );
-          return { isError: false, auditVerdict: 'pass', content };
-        }
-      } catch {
-        // Proceed with normal kick flow if verification failed
+    let skipAuditBecausePendingVerified = false;
+    if (prior.rows[0]?.status === 'pending') {
+      if (!grp.gatewayGroupId) {
+        return {
+          isError: true,
+          errorCode: 'GROUP_UNREACHABLE',
+          auditVerdict: 'pass',
+          content: makeToolErrorJson('GROUP_UNREACHABLE', 'Group gateway mapping missing during kick recovery'),
+        };
       }
+      // Recovering a crash during kick_user: MUST verify with gateway member list BEFORE retrying!
+      // If member lookup fails (e.g., 503/504), DO NOT blindly re-invoke kickMember because the prior
+      // kick may have already succeeded on gateway; keep status='pending' for future verification.
+      let members: Array<{ platformUserId: string }> | null = null;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          members = await this.gateway.getGroupMembers(grp.gatewayGroupId);
+          break;
+        } catch {
+          if (attempt < 2 && getRemainingMs() > 200) {
+            await sleep(Math.min(150, getRemainingMs()));
+          }
+        }
+      }
+      if (!members) {
+        return {
+          isError: true,
+          errorCode: 'KICK_FAILED',
+          auditVerdict: 'pass',
+          content: makeToolErrorJson(
+            'KICK_FAILED',
+            'Prior kick_user outcome could not be verified because member lookup failed; refusing to re-execute kick blindly',
+          ),
+        };
+      }
+      const stillThere = members.some((m) => m.platformUserId === platformUserId);
+      if (!stillThere) {
+        const content = JSON.stringify({ kicked: true });
+        await this.pool.query(
+          `UPDATE agent_tool_executions
+           SET status = 'completed', result_content = $3, is_error = FALSE, error_code = NULL
+           WHERE run_id = $1 AND tool_use_id = $2`,
+          [runId, toolUseId, content],
+        );
+        await this.pool.query(
+          'DELETE FROM group_members WHERE group_id = $1 AND platform_user_id = $2',
+          [groupId, platformUserId],
+        );
+        return { isError: false, auditVerdict: 'pass', content };
+      }
+      // Confirmed still in group on gateway; prior audit already passed before pending intent was written
+      skipAuditBecausePendingVerified = true;
     }
 
     if (!grp.autoKickEnabled) {
@@ -1785,25 +1831,27 @@ export class AgentService {
       };
     }
 
-    const auditText = JSON.stringify({
-      action: 'kick',
-      platform_user_id: platformUserId,
-      reason,
-    });
-    const audit = await this.callAuditWithRetries(auditText, groupId, getRemainingMs);
-    if (!audit.ok) {
-      if (audit.wallClockExceeded) {
-        return { wallClockExceeded: true, isError: true, content: '' };
+    if (!skipAuditBecausePendingVerified) {
+      const auditText = JSON.stringify({
+        action: 'kick',
+        platform_user_id: platformUserId,
+        reason,
+      });
+      const audit = await this.callAuditWithRetries(auditText, groupId, getRemainingMs);
+      if (!audit.ok) {
+        if (audit.wallClockExceeded) {
+          return { wallClockExceeded: true, isError: true, content: '' };
+        }
+        return { blocked: true, isError: true, errorCode: 'AUDIT_BLOCKED', content: '' };
       }
-      return { blocked: true, isError: true, errorCode: 'AUDIT_BLOCKED', content: '' };
-    }
-    if (audit.verdict === 'fail') {
-      return {
-        isError: true,
-        errorCode: 'AUDIT_REJECTED',
-        auditVerdict: 'fail',
-        content: makeToolErrorJson('AUDIT_REJECTED', audit.reason || 'Kick rejected by audit'),
-      };
+      if (audit.verdict === 'fail') {
+        return {
+          isError: true,
+          errorCode: 'AUDIT_REJECTED',
+          auditVerdict: 'fail',
+          content: makeToolErrorJson('AUDIT_REJECTED', audit.reason || 'Kick rejected by audit'),
+        };
+      }
     }
 
     // Re-check policy & wall clock after audit (A5 #6 & F10)

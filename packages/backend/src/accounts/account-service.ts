@@ -78,16 +78,43 @@ export class AccountService {
 
     await client.query('DELETE FROM group_members WHERE account_id = $1', [accountId]);
 
-    const cancelledMsgs = await client.query<{ client_msg_id: string | null }>(
+    const cancelledMsgs = await client.query<{
+      group_id: string;
+      msg_id: string | null;
+      client_msg_id: string | null;
+      sender_platform_user_id: string;
+      is_own: boolean;
+      text: string;
+      sent_at: Date;
+      delivery_status: string;
+      fail_code: string | null;
+    }>(
       `UPDATE messages
        SET delivery_status = 'cancelled',
            fail_code = 'ACCOUNT_TERMINAL',
            updated_at = NOW()
        WHERE sender_account_id = $1
          AND delivery_status = 'queued'
-       RETURNING client_msg_id`,
+       RETURNING group_id, msg_id, client_msg_id, sender_platform_user_id, is_own, text, sent_at, delivery_status, fail_code`,
       [accountId],
     );
+
+    const msgEvents: WsEventFrame[] = [];
+    for (const cm of cancelledMsgs.rows) {
+      msgEvents.push(
+        await recordEvent(client, 'message', {
+          groupId: cm.group_id,
+          msgId: cm.msg_id,
+          clientMsgId: cm.client_msg_id,
+          senderPlatformUserId: cm.sender_platform_user_id,
+          isOwn: cm.is_own,
+          text: cm.text,
+          sentAt: cm.sent_at.toISOString(),
+          deliveryStatus: cm.delivery_status,
+          failCode: cm.fail_code,
+        }),
+      );
+    }
 
     const cancelledClientIds = cancelledMsgs.rows
       .map((r) => r.client_msg_id)
@@ -125,7 +152,7 @@ export class AccountService {
       status: terminalStatus,
     });
 
-    return [evChanged, evTerminal];
+    return [...msgEvents, evChanged, evTerminal];
   }
 
   /**

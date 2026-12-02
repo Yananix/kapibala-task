@@ -8,6 +8,7 @@ export class PlatformWsClient {
   private ws: WebSocket | null = null;
   private status: WsStatus = 'disconnected';
   private lastSeq = 0;
+  private hasAuthenticatedOnce = false;
   private seenSeqs = new Set<number>();
   private listeners = new Set<WsListener>();
   private statusListeners = new Set<(status: WsStatus) => void>();
@@ -82,7 +83,8 @@ export class PlatformWsClient {
         type: 'auth',
         accessToken: currentToken,
       };
-      if (this.lastSeq > 0) {
+      // Send sinceSeq on every reconnect (including 0 when disconnected before first event arrived)
+      if (this.hasAuthenticatedOnce || this.lastSeq > 0) {
         authMsg.sinceSeq = this.lastSeq;
       }
       ws.send(JSON.stringify(authMsg));
@@ -94,6 +96,7 @@ export class PlatformWsClient {
         if (msg.type === 'auth') {
           if (msg.success === true) {
             this.attempt = 0;
+            this.hasAuthenticatedOnce = true;
             this.setStatus('connected');
           } else {
             // Try refreshing token on auth failure
