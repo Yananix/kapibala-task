@@ -103,6 +103,14 @@ export interface AgentRunDto {
   steps?: AgentRunStepDto[];
 }
 
+interface PendingToolUse {
+  stepIndex: number;
+  toolUseId: string;
+  name: string;
+  input: Record<string, unknown>;
+  rawResponse: string;
+}
+
 interface AgentRunRow {
   id: string;
   group_id: string;
@@ -116,6 +124,7 @@ interface AgentRunRow {
   used_tool_use_ids: string[];
   repeated_get_recent_count: number;
   last_get_recent_limit: number | null;
+  pending_tool_use: PendingToolUse | null;
 }
 
 /**
@@ -634,6 +643,7 @@ export class AgentService {
                used_tool_use_ids = $6::jsonb,
                repeated_get_recent_count = $7,
                last_get_recent_limit = $8,
+               pending_tool_use = NULL,
                lease_until = NOW() + INTERVAL '5 seconds',
                updated_at = NOW()
            WHERE id = $1`,
@@ -658,6 +668,7 @@ export class AgentService {
                end_reason = $3,
                summary = COALESCE($4, summary),
                elapsed_active_ms = $5,
+               pending_tool_use = NULL,
                lease_owner = NULL,
                lease_until = NULL,
                updated_at = NOW()
@@ -728,7 +739,8 @@ export class AgentService {
     const loadRes = await this.pool.query<AgentRunRow>(
       `SELECT id, group_id, status, end_reason, summary, messages_history,
               step_count, consecutive_protocol_errors, elapsed_active_ms,
-              used_tool_use_ids, repeated_get_recent_count, last_get_recent_limit
+              used_tool_use_ids, repeated_get_recent_count, last_get_recent_limit,
+              pending_tool_use
        FROM agent_runs
        WHERE id = $1`,
       [runId],
@@ -748,6 +760,7 @@ export class AgentService {
     const usedToolUseIds = Array.isArray(row.used_tool_use_ids) ? [...row.used_tool_use_ids] : [];
     let repeatedGetRecentCount = row.repeated_get_recent_count;
     let lastGetRecentLimit = row.last_get_recent_limit;
+    let pendingToolUse: PendingToolUse | null = row.pending_tool_use ?? null;
 
     const currentCheckpoint = () => ({
       messagesHistory,
@@ -769,163 +782,213 @@ export class AgentService {
         return;
       }
 
-      if (stepCount >= MAX_STEPS) {
-        await this.commitStepTransaction({
-          runId,
-          groupId,
-          finish: { status: 'failed', endReason: 'budget_exhausted', elapsedActiveMs: getActiveMs() },
-        });
-        return;
-      }
+      let toolUseId: string;
+      let name: string;
+      let input: Record<string, unknown>;
+      let rawResponse: string;
 
-      const grpState = await this.isGroupStillAgentActive(groupId);
-      if (!grpState.active) {
-        await this.commitStepTransaction({
-          runId,
-          groupId,
-          finish: { status: 'cancelled', endReason: 'cancelled', elapsedActiveMs: getActiveMs() },
-        });
-        return;
-      }
+      if (pendingToolUse) {
+        // F5: Resume interrupted / pending-reconcile tool_use directly without calling /agent/turn again
+        toolUseId = pendingToolUse.toolUseId;
+        name = pendingToolUse.name;
+        input = pendingToolUse.input;
+        rawResponse = pendingToolUse.rawResponse;
+        stepCount = pendingToolUse.stepIndex;
+        pendingToolUse = null;
+      } else {
+        if (stepCount >= MAX_STEPS) {
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            finish: { status: 'failed', endReason: 'budget_exhausted', elapsedActiveMs: getActiveMs() },
+          });
+          return;
+        }
 
-      stepCount += 1;
-      const effectiveTurnTimeout = Math.min(this.turnTimeoutMs, getRemainingMs());
-      const turnRes = await this.callAgentTurn(runId, messagesHistory, effectiveTurnTimeout);
+        const grpState = await this.isGroupStillAgentActive(groupId);
+        if (!grpState.active) {
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            finish: { status: 'cancelled', endReason: 'cancelled', elapsedActiveMs: getActiveMs() },
+          });
+          return;
+        }
 
-      // F10: If total wall-clock expired during turn, terminate with wall_clock
-      if (getRemainingMs() <= 0) {
-        await this.commitStepTransaction({
-          runId,
-          groupId,
-          finish: { status: 'failed', endReason: 'wall_clock', elapsedActiveMs: getActiveMs() },
-        });
-        return;
-      }
+        stepCount += 1;
+        const effectiveTurnTimeout = Math.min(this.turnTimeoutMs, getRemainingMs());
+        const turnRes = await this.callAgentTurn(runId, messagesHistory, effectiveTurnTimeout);
 
-      if (turnRes.kind === 'timeout') {
-        consecutiveProtocolErrors += 1;
-        messagesHistory.push({
-          role: 'user',
-          content: [{ type: 'text', text: 'PROTOCOL_ERROR TURN_TIMEOUT: Agent turn timed out; please respond promptly.' }],
-        });
-        const hitLimit = consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS;
-        await this.commitStepTransaction({
-          runId,
-          groupId,
-          step: {
-            stepIndex: stepCount,
-            kind: 'protocol_error',
-            isError: true,
-            errorCode: 'TURN_TIMEOUT',
-            resultSummary: 'Agent turn timed out',
-            rawResponse: '',
-          },
-          checkpoint: currentCheckpoint(),
-          finish: hitLimit
-            ? { status: 'failed', endReason: 'protocol_errors', elapsedActiveMs: getActiveMs() }
-            : undefined,
-        });
-        if (hitLimit) return;
-        continue;
-      }
+        // F10: If total wall-clock expired during turn, terminate with wall_clock
+        if (getRemainingMs() <= 0) {
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            finish: { status: 'failed', endReason: 'wall_clock', elapsedActiveMs: getActiveMs() },
+          });
+          return;
+        }
 
-      if (turnRes.kind === 'bad_json') {
-        consecutiveProtocolErrors += 1;
-        messagesHistory.push({
-          role: 'user',
-          content: [{ type: 'text', text: `PROTOCOL_ERROR BAD_JSON: ${turnRes.reason}` }],
-        });
-        const hitLimit = consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS;
-        await this.commitStepTransaction({
-          runId,
-          groupId,
-          step: {
-            stepIndex: stepCount,
-            kind: 'protocol_error',
-            isError: true,
-            errorCode: 'BAD_JSON',
-            resultSummary: turnRes.reason,
-            rawResponse: turnRes.rawResponse,
-          },
-          checkpoint: currentCheckpoint(),
-          finish: hitLimit
-            ? { status: 'failed', endReason: 'protocol_errors', elapsedActiveMs: getActiveMs() }
-            : undefined,
-        });
-        if (hitLimit) return;
-        continue;
-      }
-
-      // Handle end_turn (F10: re-check external state before finishing as final!)
-      if (turnRes.kind === 'end_turn') {
-        consecutiveProtocolErrors = 0;
-        const postGrp = await this.isGroupStillAgentActive(groupId);
-        await this.commitStepTransaction({
-          runId,
-          groupId,
-          step: {
-            stepIndex: stepCount,
-            kind: 'final',
-            resultSummary: turnRes.text,
-            rawResponse: turnRes.rawResponse,
-          },
-          checkpoint: currentCheckpoint(),
-          finish: postGrp.active
-            ? {
-                status: 'finished',
-                endReason: 'final',
-                summary: turnRes.text,
-                elapsedActiveMs: getActiveMs(),
-              }
-            : {
-                status: 'cancelled',
-                endReason: 'cancelled',
-                elapsedActiveMs: getActiveMs(),
-              },
-        });
-        return;
-      }
-
-      const { toolUseId, name, input, rawResponse } = turnRes;
-
-      if (usedToolUseIds.includes(toolUseId)) {
-        consecutiveProtocolErrors += 1;
-        messagesHistory.push({
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: `PROTOCOL_ERROR DUPLICATE_TOOL_USE_ID: tool_use.id "${toolUseId}" was already used; generate a fresh id.`,
+        if (turnRes.kind === 'timeout') {
+          consecutiveProtocolErrors += 1;
+          messagesHistory.push({
+            role: 'user',
+            content: [{ type: 'text', text: 'PROTOCOL_ERROR TURN_TIMEOUT: Agent turn timed out; please respond promptly.' }],
+          });
+          const hitLimit = consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS;
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            step: {
+              stepIndex: stepCount,
+              kind: 'protocol_error',
+              isError: true,
+              errorCode: 'TURN_TIMEOUT',
+              resultSummary: 'Agent turn timed out',
+              rawResponse: '',
             },
-          ],
-        });
-        const hitLimit = consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS;
-        await this.commitStepTransaction({
-          runId,
-          groupId,
-          step: {
-            stepIndex: stepCount,
-            kind: 'protocol_error',
-            isError: true,
-            errorCode: 'DUPLICATE_TOOL_USE_ID',
-            resultSummary: `Duplicate tool_use.id "${toolUseId}"`,
-            rawResponse,
-          },
-          checkpoint: currentCheckpoint(),
-          finish: hitLimit
-            ? { status: 'failed', endReason: 'protocol_errors', elapsedActiveMs: getActiveMs() }
-            : undefined,
-        });
-        if (hitLimit) return;
-        continue;
-      }
+            checkpoint: currentCheckpoint(),
+            finish: hitLimit
+              ? { status: 'failed', endReason: 'protocol_errors', elapsedActiveMs: getActiveMs() }
+              : undefined,
+          });
+          if (hitLimit) return;
+          continue;
+        }
 
-      consecutiveProtocolErrors = 0;
-      usedToolUseIds.push(toolUseId);
-      messagesHistory.push({
-        role: 'assistant',
-        content: [{ type: 'tool_use', id: toolUseId, name, input }],
-      });
+        if (turnRes.kind === 'bad_json') {
+          consecutiveProtocolErrors += 1;
+          messagesHistory.push({
+            role: 'user',
+            content: [{ type: 'text', text: `PROTOCOL_ERROR BAD_JSON: ${turnRes.reason}` }],
+          });
+          const hitLimit = consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS;
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            step: {
+              stepIndex: stepCount,
+              kind: 'protocol_error',
+              isError: true,
+              errorCode: 'BAD_JSON',
+              resultSummary: turnRes.reason,
+              rawResponse: turnRes.rawResponse,
+            },
+            checkpoint: currentCheckpoint(),
+            finish: hitLimit
+              ? { status: 'failed', endReason: 'protocol_errors', elapsedActiveMs: getActiveMs() }
+              : undefined,
+          });
+          if (hitLimit) return;
+          continue;
+        }
+
+        // Handle end_turn (F10: re-check external state before finishing as final!)
+        if (turnRes.kind === 'end_turn') {
+          consecutiveProtocolErrors = 0;
+          const postGrp = await this.isGroupStillAgentActive(groupId);
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            step: {
+              stepIndex: stepCount,
+              kind: 'final',
+              resultSummary: turnRes.text,
+              rawResponse: turnRes.rawResponse,
+            },
+            checkpoint: currentCheckpoint(),
+            finish: postGrp.active
+              ? {
+                  status: 'finished',
+                  endReason: 'final',
+                  summary: turnRes.text,
+                  elapsedActiveMs: getActiveMs(),
+                }
+              : {
+                  status: 'cancelled',
+                  endReason: 'cancelled',
+                  elapsedActiveMs: getActiveMs(),
+                },
+          });
+          return;
+        }
+
+        toolUseId = turnRes.toolUseId;
+        name = turnRes.name;
+        input = turnRes.input;
+        rawResponse = turnRes.rawResponse;
+
+        if (usedToolUseIds.includes(toolUseId)) {
+          consecutiveProtocolErrors += 1;
+          messagesHistory.push({
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `PROTOCOL_ERROR DUPLICATE_TOOL_USE_ID: tool_use.id "${toolUseId}" was already used; generate a fresh id.`,
+              },
+            ],
+          });
+          const hitLimit = consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS;
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            step: {
+              stepIndex: stepCount,
+              kind: 'protocol_error',
+              isError: true,
+              errorCode: 'DUPLICATE_TOOL_USE_ID',
+              resultSummary: `Duplicate tool_use.id "${toolUseId}"`,
+              rawResponse,
+            },
+            checkpoint: currentCheckpoint(),
+            finish: hitLimit
+              ? { status: 'failed', endReason: 'protocol_errors', elapsedActiveMs: getActiveMs() }
+              : undefined,
+          });
+          if (hitLimit) return;
+          continue;
+        }
+
+        consecutiveProtocolErrors = 0;
+        usedToolUseIds.push(toolUseId);
+        messagesHistory.push({
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: toolUseId, name, input }],
+        });
+
+        // F5: Persist received side-effecting tool_use BEFORE executing external audit/gateway calls
+        if (name === 'send_message' || name === 'kick_user') {
+          const ptu: PendingToolUse = {
+            stepIndex: stepCount,
+            toolUseId,
+            name,
+            input,
+            rawResponse,
+          };
+          await this.pool.query(
+            `UPDATE agent_runs
+             SET pending_tool_use = $2::jsonb,
+                 messages_history = $3::jsonb,
+                 step_count = $4,
+                 consecutive_protocol_errors = $5,
+                 elapsed_active_ms = $6,
+                 used_tool_use_ids = $7::jsonb,
+                 lease_until = NOW() + INTERVAL '5 seconds',
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [
+              runId,
+              JSON.stringify(ptu),
+              JSON.stringify(messagesHistory),
+              stepCount,
+              consecutiveProtocolErrors,
+              Math.max(0, Math.round(getActiveMs())),
+              JSON.stringify(usedToolUseIds),
+            ],
+          );
+        }
+      }
 
       const knownToolNames = new Set(AGENT_TOOLS.map((t) => t.name));
       if (!knownToolNames.has(name as (typeof AGENT_TOOLS)[number]['name'])) {
@@ -1233,6 +1296,22 @@ export class AgentService {
           reason: parsed.data.reason,
           getRemainingMs,
         });
+
+        if (kickOutcome.pendingReconcile) {
+          // F5: Member query is temporarily unavailable (503/504) while prior kick outcome is
+          // unconfirmed. Hold in pending reconciliation without writing a false failure step;
+          // release lease briefly so the poller retries reconciliation until member query recovers!
+          await this.pool.query(
+            `UPDATE agent_runs
+             SET elapsed_active_ms = $2,
+                 lease_owner = NULL,
+                 lease_until = NOW() + INTERVAL '350 milliseconds',
+                 updated_at = NOW()
+             WHERE id = $1 AND status = 'running'`,
+            [runId, Math.max(0, Math.round(getActiveMs() + 350))],
+          );
+          return;
+        }
 
         if (kickOutcome.wallClockExceeded) {
           await this.commitStepTransaction({
@@ -1739,6 +1818,7 @@ export class AgentService {
   }): Promise<{
     blocked?: boolean;
     wallClockExceeded?: boolean;
+    pendingReconcile?: boolean;
     isError: boolean;
     errorCode?: string;
     auditVerdict?: string | null;
@@ -1779,30 +1859,41 @@ export class AgentService {
           content: makeToolErrorJson('GROUP_UNREACHABLE', 'Group gateway mapping missing during kick recovery'),
         };
       }
-      // Recovering a crash during kick_user: MUST verify with gateway member list BEFORE retrying!
-      // If member lookup fails (e.g., 503/504), DO NOT blindly re-invoke kickMember because the prior
-      // kick may have already succeeded on gateway; keep status='pending' for future verification.
+      // Recovering a crash during kick_user: verify with gateway member list BEFORE retrying!
+      // If member lookup is temporarily unavailable (503/504/network), DO NOT record a false
+      // failure and DO NOT re-invoke kickMember — return pendingReconcile so the run waits in
+      // pending confirmation and delivers the real result once member lookup recovers!
       let members: Array<{ platformUserId: string }> | null = null;
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         try {
           members = await this.gateway.getGroupMembers(grp.gatewayGroupId);
           break;
-        } catch {
-          if (attempt < 2 && getRemainingMs() > 200) {
-            await sleep(Math.min(150, getRemainingMs()));
+        } catch (err) {
+          if (err instanceof GatewayError && (err.status === 404 || err.status === 403)) {
+            const errContent = makeToolErrorJson('GROUP_UNREACHABLE', err.message);
+            await this.pool.query(
+              `UPDATE agent_tool_executions
+               SET status = 'completed', result_content = $3, is_error = TRUE, error_code = 'GROUP_UNREACHABLE'
+               WHERE run_id = $1 AND tool_use_id = $2`,
+              [runId, toolUseId, errContent],
+            );
+            return {
+              isError: true,
+              errorCode: 'GROUP_UNREACHABLE',
+              auditVerdict: 'pass',
+              content: errContent,
+            };
+          }
+          if (attempt < 2 && getRemainingMs() > 150) {
+            await sleep(Math.min(120, getRemainingMs()));
           }
         }
       }
       if (!members) {
-        return {
-          isError: true,
-          errorCode: 'KICK_FAILED',
-          auditVerdict: 'pass',
-          content: makeToolErrorJson(
-            'KICK_FAILED',
-            'Prior kick_user outcome could not be verified because member lookup failed; refusing to re-execute kick blindly',
-          ),
-        };
+        if (getRemainingMs() <= 0) {
+          return { wallClockExceeded: true, isError: true, content: '' };
+        }
+        return { pendingReconcile: true, isError: false, content: '' };
       }
       const stillThere = members.some((m) => m.platformUserId === platformUserId);
       if (!stillThere) {
@@ -1936,11 +2027,11 @@ export class AgentService {
               };
             }
           } catch {
-            result = {
-              isError: true,
-              errorCode: 'SEND_TIMEOUT',
-              content: makeToolErrorJson('SEND_TIMEOUT', 'Kick timed out and status could not be verified'),
-            };
+            // Keep pending in agent_tool_executions until member query recovers!
+            if (getRemainingMs() <= 0) {
+              return { wallClockExceeded: true, isError: true, content: '' };
+            }
+            return { pendingReconcile: true, isError: false, content: '' };
           }
         } else {
           result = {

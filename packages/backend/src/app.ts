@@ -194,7 +194,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     sseConsumer.start();
     sequenceService.startScheduler(120);
     groupService.startLeasePoller(1000);
-    agentService.startLeasePoller(1000);
+    agentService.startLeasePoller(400);
     void agentService.resumeRunningRuns().catch(() => {});
   }
 

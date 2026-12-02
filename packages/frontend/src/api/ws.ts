@@ -8,6 +8,8 @@ export class PlatformWsClient {
   private ws: WebSocket | null = null;
   private status: WsStatus = 'disconnected';
   private lastSeq = 0;
+  private contiguousSeq = 0;
+  private gapDetectedAt = 0;
   private hasAuthenticatedOnce = false;
   private seenSeqs = new Set<number>();
   private listeners = new Set<WsListener>();
@@ -83,9 +85,13 @@ export class PlatformWsClient {
         type: 'auth',
         accessToken: currentToken,
       };
-      // Send sinceSeq on every reconnect (including 0 when disconnected before first event arrived)
+      // Send contiguousSeq on reconnect so any late-committing gap below lastSeq is also replayed!
       if (this.hasAuthenticatedOnce || this.lastSeq > 0) {
-        authMsg.sinceSeq = this.lastSeq;
+        const hasOpenGap =
+          this.contiguousSeq < this.lastSeq &&
+          this.gapDetectedAt > 0 &&
+          Date.now() - this.gapDetectedAt < 60_000;
+        authMsg.sinceSeq = hasOpenGap ? this.contiguousSeq : this.lastSeq;
       }
       ws.send(JSON.stringify(authMsg));
     };
@@ -121,16 +127,25 @@ export class PlatformWsClient {
           if (this.seenSeqs.has(msg.seq)) {
             return;
           }
+          if (this.lastSeq === 0 && this.contiguousSeq === 0) {
+            this.contiguousSeq = msg.seq - 1;
+          }
           this.seenSeqs.add(msg.seq);
+          if (msg.seq > this.lastSeq) {
+            this.lastSeq = msg.seq;
+          }
+          while (this.seenSeqs.has(this.contiguousSeq + 1)) {
+            this.contiguousSeq += 1;
+          }
+          this.gapDetectedAt =
+            this.contiguousSeq < this.lastSeq ? this.gapDetectedAt || Date.now() : 0;
+
           if (this.seenSeqs.size > 5000) {
-            // Keep memory bounded while retaining recent seqs
-            const cutoff = this.lastSeq - 2000;
+            // Keep memory bounded while retaining recent seqs and everything above contiguousSeq
+            const cutoff = Math.min(this.contiguousSeq, this.lastSeq - 2000);
             for (const s of this.seenSeqs) {
               if (s < cutoff) this.seenSeqs.delete(s);
             }
-          }
-          if (msg.seq > this.lastSeq) {
-            this.lastSeq = msg.seq;
           }
           const frame = msg as unknown as WsEventFrame;
           for (const listener of this.listeners) {

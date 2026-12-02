@@ -942,7 +942,7 @@ describe('Technical Review Fixes (F1-F12)', () => {
     }
   });
 
-  it('Round 2 F5: kick_user recovery refuses to re-invoke gateway kick when member lookup fails', async () => {
+  it('Round 2 & 3 F5: pending kick_user holds reconciliation during 503 without re-kicking or false KICK_FAILED, then records {kicked:true} once member lookup recovers', async () => {
     const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl, AGENT_URL: agentUrl });
     const app = await buildApp({ config, pool, startBackgroundWorkers: false });
     try {
@@ -966,56 +966,159 @@ describe('Technical Review Fixes (F1-F12)', () => {
       );
 
       const runId = randomUUID();
+      const pendingToolUse = {
+        stepIndex: 1,
+        toolUseId: 'tc-kick-1',
+        name: 'kick_user',
+        input: { platform_user_id: 'ext-spammer', reason: 'spam' },
+        rawResponse: '{"stop_reason":"tool_use"}',
+      };
       await pool.query(
-        `INSERT INTO agent_runs (id, group_id, status, messages_history)
-         VALUES ($1, $2, 'running', $3::jsonb)`,
+        `INSERT INTO agent_runs (id, group_id, status, step_count, used_tool_use_ids, messages_history, pending_tool_use)
+         VALUES ($1, $2, 'running', 1, $3::jsonb, $4::jsonb, $5::jsonb)`,
         [
           runId,
           groupId,
+          JSON.stringify(['tc-kick-1']),
           JSON.stringify([
             { role: 'user', content: [{ type: 'text', text: JSON.stringify({ groupId, triggerMessages: [] }) }] },
+            {
+              role: 'assistant',
+              content: [{ type: 'tool_use', id: 'tc-kick-1', name: 'kick_user', input: pendingToolUse.input }],
+            },
           ]),
+          JSON.stringify(pendingToolUse),
         ],
       );
-      // Pre-existing write-ahead 'pending' kick_user intent (crash occurred right after kick succeeded)
+      // Pre-existing write-ahead 'pending' kick_user intent (gateway ALREADY removed ext-spammer before crash!)
       await pool.query(
         `INSERT INTO agent_tool_executions (run_id, tool_use_id, tool_name, status, result_content, is_error, audit_verdict)
          VALUES ($1, 'tc-kick-1', 'kick_user', 'pending', '{}', FALSE, 'pass')`,
         [runId],
       );
 
-      mockAgent.setDefaultTurnScript([
-        {
-          kind: 'tool_use',
-          id: 'tc-kick-1',
-          name: 'kick_user',
-          input: { platform_user_id: 'ext-spammer', reason: 'spam' },
-        },
-        { kind: 'end_turn', text: 'stopped safely' },
-      ]);
+      // Next /agent/turn (after kick_user tool_result is delivered) will end_turn
+      mockAgent.setDefaultTurnScript([{ kind: 'end_turn', text: 'confirmed kicked' }]);
 
-      // Simulate member lookup failing on recovery while kickMember would have been reachable
-      vi.spyOn(app.gatewayClient, 'getGroupMembers').mockRejectedValue(
-        new GatewayError(503, 'SERVICE_UNAVAILABLE', 'Member query temporarily unavailable'),
-      );
+      // Phase 1: Member lookup temporarily returns 503 while kickMember would have been reachable
+      let failMembers = true;
+      const origGetMembers = app.gatewayClient.getGroupMembers.bind(app.gatewayClient);
+      vi.spyOn(app.gatewayClient, 'getGroupMembers').mockImplementation(async (gid) => {
+        if (failMembers) {
+          throw new GatewayError(503, 'SERVICE_UNAVAILABLE', 'Member query temporarily unavailable');
+        }
+        return origGetMembers(gid);
+      });
       const kickSpy = vi.spyOn(app.gatewayClient, 'kickMember');
 
+      app.agentService.startLeasePoller(250);
       await app.agentService.resumeRunningRuns();
-      await waitFor(async () => {
-        const r = await pool.query<{ status: string }>('SELECT status FROM agent_runs WHERE id = $1', [runId]);
-        return r.rows[0]?.status === 'finished' ? true : false;
-      });
+      await sleep(600);
 
-      // Must NEVER blindly re-invoke kickMember when prior outcome cannot be verified!
+      // While 503 is active: NO duplicate kickMember call, NO false failed step, run stays 'running'
       expect(kickSpy).toHaveBeenCalledTimes(0);
-
-      // Pending record stays 'pending' so future verification still guards against duplicate kicks
-      const execRow = await pool.query<{ status: string }>(
+      const midRun = await app.agentService.getRun(runId);
+      expect(midRun.status).toBe('running');
+      expect(midRun.steps ?? []).toHaveLength(0);
+      const midExec = await pool.query<{ status: string }>(
         'SELECT status FROM agent_tool_executions WHERE run_id = $1 AND tool_use_id = $2',
         [runId, 'tc-kick-1'],
       );
-      expect(execRow.rows[0]?.status).toBe('pending');
+      expect(midExec.rows[0]?.status).toBe('pending');
+
+      // Phase 2: Member lookup recovers -> run reconciles true { kicked: true } result & finishes!
+      failMembers = false;
+      const finalRun = await waitFor(async () => {
+        const r = await app.agentService.getRun(runId);
+        return r.status === 'finished' ? r : false;
+      }, 4000);
+
+      expect(kickSpy).toHaveBeenCalledTimes(0);
+      expect(finalRun.endReason).toBe('final');
+      const kickStep = finalRun.steps?.find((s) => s.name === 'kick_user');
+      expect(kickStep).toBeTruthy();
+      expect(kickStep?.isError).toBe(false);
+      expect(kickStep?.errorCode).toBeNull();
+      expect(kickStep?.resultSummary).toContain('"kicked":true');
     } finally {
+      await app.close();
+    }
+  });
+
+  it('Round 3 F9: late-committing transaction (>130 intervening seqs & >3.3s delay) pushes to connected WS', async () => {
+    const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl, AGENT_URL: agentUrl });
+    const app = await buildApp({ config, pool, startBackgroundWorkers: false });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = (app.server.address() as AddressInfo).port;
+
+    const conn1 = await pool.connect();
+    const conn2 = await pool.connect();
+    try {
+      const { accessToken } = await loginAdmin(app);
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      const receivedSeqs: number[] = [];
+
+      await new Promise<void>((resolve, reject) => {
+        ws.on('open', () => {
+          ws.send(JSON.stringify({ type: 'auth', accessToken }));
+        });
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString('utf8')) as {
+            seq?: number;
+            type: string;
+            success?: boolean;
+          };
+          if (msg.type === 'auth' && msg.success) {
+            resolve();
+            return;
+          }
+          if (typeof msg.seq === 'number') {
+            receivedSeqs.push(msg.seq);
+          }
+        });
+        ws.on('error', reject);
+      });
+
+      // 1. Open transaction on conn1, allocate seq (e.g. 82), and hold uncommitted!
+      await conn1.query('BEGIN');
+      const lateIns = await conn1.query<{ seq: string }>(
+        `INSERT INTO system_events (type, payload)
+         VALUES ('account_status_changed', '{"accountId":"acc-late","from":"idle","to":"online"}'::jsonb)
+         RETURNING seq`,
+      );
+      const lateSeq = Number(lateIns.rows[0].seq);
+
+      // 2. Commit 135 subsequent events on conn2 while conn1 is still open
+      let highestCommittedSeq = 0;
+      for (let i = 0; i < 135; i += 1) {
+        const r = await conn2.query<{ seq: string }>(
+          `INSERT INTO system_events (type, payload)
+           VALUES ('account_status_changed', $1::jsonb)
+           RETURNING seq`,
+          [JSON.stringify({ accountId: 'acc-fast', idx: i })],
+        );
+        highestCommittedSeq = Number(r.rows[0].seq);
+      }
+
+      // 3. Wait until authenticated WS has already received the 135th event (seq 212+ equivalent)
+      await waitFor(
+        async () => (receivedSeqs.includes(highestCommittedSeq) ? true : false),
+        3000,
+      );
+      expect(receivedSeqs).not.toContain(lateSeq);
+
+      // 4. Delay > 3.3s past old lookback window, then commit conn1!
+      await sleep(3350);
+      await conn1.query('COMMIT');
+
+      // 5. Connected WS must still receive lateSeq without reconnecting!
+      await waitFor(async () => (receivedSeqs.includes(lateSeq) ? true : false), 2000);
+      expect(receivedSeqs).toContain(lateSeq);
+      ws.close();
+    } finally {
+      await conn1.query('ROLLBACK').catch(() => {});
+      conn1.release();
+      conn2.release();
       await app.close();
     }
   });
