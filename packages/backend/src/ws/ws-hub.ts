@@ -6,7 +6,7 @@ import type pg from 'pg';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 import type { AuthService } from '../auth/auth-service.js';
-import type { EventBus } from '../events/event-bus.js';
+import { publishPendingSystemEvents, type EventBus } from '../events/event-bus.js';
 
 const AuthMessageSchema = z.object({
   type: z.literal('auth'),
@@ -21,12 +21,8 @@ interface ClientState {
   sessionId: string | null;
   expMs: number;
   lastSentSeq: number;
-  sentSeqs: Set<number>;
   buffer: WsEventFrame[];
 }
-
-const GAP_RETENTION_MS = 10 * 60 * 1000; // Retain uncommitted seq gaps for 10 minutes
-const MAX_TRACKED_GAPS = 10_000;
 
 export function registerWebSocketServer(options: {
   app: FastifyInstance;
@@ -39,17 +35,16 @@ export function registerWebSocketServer(options: {
   const clients = new Set<ClientState>();
 
   let closing = false;
-  let maxSeenSeq: number | null = null;
-  const missingSeqs = new Map<number, number>(); // seq -> firstDetectedAtMs
-  let pollingEvents = false;
+  let lastDispatchedSeq: number | null = null;
+  let flushing = false;
+  let needsAnotherFlush = false;
+  let flushTimer: NodeJS.Timeout | null = null;
+  let activeFlushPromise: Promise<void> | null = null;
 
-  // PG LISTEN/NOTIFY state for instant commit-time delivery of late/cross-instance transactions
+  // PG LISTEN/NOTIFY state for instant commit-time wakeup across instances and raw DB writers
   let listenClient: pg.PoolClient | null = null;
   let startingListener: Promise<void> | null = null;
   let listenReconnectTimer: NodeJS.Timeout | null = null;
-  const notifiedSeqBatch = new Set<number>();
-  let notifyFlushTimer: NodeJS.Timeout | null = null;
-  let activeNotifyFlush: Promise<void> | null = null;
 
   function hasAuthenticatedClients(): boolean {
     for (const c of clients) {
@@ -58,59 +53,11 @@ export function registerWebSocketServer(options: {
     return false;
   }
 
-  async function initSeqWatermarks(hintSinceSeq?: number): Promise<void> {
-    if (maxSeenSeq !== null) return;
+  async function getMaxPublishedSeq(): Promise<number> {
     const res = await pool.query<{ max_seq: string }>(
-      'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM system_events',
+      'SELECT COALESCE(MAX(published_seq), 0) AS max_seq FROM system_events',
     );
-    const currentMax = Number(res.rows[0]?.max_seq ?? 0);
-    const scanFloor =
-      hintSinceSeq !== undefined
-        ? Math.max(1, Math.min(hintSinceSeq + 1, currentMax - 2000))
-        : Math.max(1, currentMax - 2000);
-
-    if (currentMax >= scanFloor) {
-      const gapsRes = await pool.query<{ seq: string }>(
-        `SELECT g AS seq
-         FROM generate_series($1::bigint, $2::bigint) AS g
-         LEFT JOIN system_events e ON e.seq = g
-         WHERE e.seq IS NULL`,
-        [scanFloor, currentMax],
-      );
-      const now = Date.now();
-      for (const row of gapsRes.rows) {
-        missingSeqs.set(Number(row.seq), now);
-      }
-    }
-    maxSeenSeq = currentMax;
-  }
-
-  function recordObservedSeq(seq: number): void {
-    if (seq <= 0) return;
-    missingSeqs.delete(seq);
-    if (maxSeenSeq === null) {
-      maxSeenSeq = seq;
-      return;
-    }
-    if (seq > maxSeenSeq) {
-      const now = Date.now();
-      for (let gap = maxSeenSeq + 1; gap < seq; gap += 1) {
-        if (missingSeqs.size < MAX_TRACKED_GAPS) {
-          missingSeqs.set(gap, now);
-        }
-      }
-      maxSeenSeq = seq;
-    }
-  }
-
-  function pruneStaleGaps(): void {
-    if (missingSeqs.size === 0) return;
-    const cutoff = Date.now() - GAP_RETENTION_MS;
-    for (const [seq, detectedAt] of missingSeqs) {
-      if (detectedAt < cutoff) {
-        missingSeqs.delete(seq);
-      }
-    }
+    return Number(res.rows[0]?.max_seq ?? 0);
   }
 
   function sendJson(ws: WebSocket, data: unknown): void {
@@ -120,20 +67,14 @@ export function registerWebSocketServer(options: {
   }
 
   function trackAndSend(state: ClientState, frame: WsEventFrame): void {
-    // F9: Ephemeral alerts (seq === 0) pass through immediately without affecting seq cursor
+    // Ephemeral DB-down alerts (seq === 0) pass through immediately without affecting seq cursor
     if (frame.seq === 0) {
       sendJson(state.ws, frame);
       return;
     }
-    if (state.sentSeqs.has(frame.seq)) return;
-    state.sentSeqs.add(frame.seq);
-    if (state.sentSeqs.size > 8192) {
-      const oldest = state.sentSeqs.values().next().value;
-      if (oldest !== undefined) state.sentSeqs.delete(oldest);
-    }
-    if (frame.seq > state.lastSentSeq) {
-      state.lastSentSeq = frame.seq;
-    }
+    // F9: Strictly monotonically increasing `seq` guaranteed by commit-order `published_seq`
+    if (frame.seq <= state.lastSentSeq) return;
+    state.lastSentSeq = frame.seq;
     sendJson(state.ws, frame);
   }
 
@@ -152,53 +93,82 @@ export function registerWebSocketServer(options: {
     }
   }
 
-  const unsubscribeBus = eventBus.subscribe((frame) => {
-    broadcastFrame(frame);
-  });
-
-  async function flushNotifiedSeqs(): Promise<void> {
-    if (closing || notifiedSeqBatch.size === 0) return;
-    const seqs = Array.from(notifiedSeqBatch);
-    notifiedSeqBatch.clear();
-    if (!hasAuthenticatedClients()) {
-      for (const s of seqs) missingSeqs.delete(s);
+  async function runFlushCycle(): Promise<void> {
+    if (closing || !hasAuthenticatedClients()) return;
+    if (flushing) {
+      needsAnotherFlush = true;
       return;
     }
+
+    flushing = true;
     try {
-      const res = await pool.query<{
-        seq: string;
-        type: WsEventType;
-        payload: Record<string, unknown>;
-      }>(
-        `SELECT seq, type, payload
-         FROM system_events
-         WHERE seq = ANY($1::bigint[])
-         ORDER BY seq ASC`,
-        [seqs],
-      );
-      for (const row of res.rows) {
-        const seq = Number(row.seq);
-        recordObservedSeq(seq);
-        broadcastFrame({ seq, type: row.type, payload: row.payload });
-      }
+      do {
+        needsAnotherFlush = false;
+        if (closing || !hasAuthenticatedClients()) break;
+
+        await publishPendingSystemEvents(pool);
+        if (lastDispatchedSeq === null) {
+          lastDispatchedSeq = await getMaxPublishedSeq();
+          continue;
+        }
+
+        const res = await pool.query<{
+          published_seq: string;
+          type: WsEventType;
+          payload: Record<string, unknown>;
+        }>(
+          `SELECT published_seq, type, payload
+           FROM system_events
+           WHERE published_seq IS NOT NULL AND published_seq > $1
+           ORDER BY published_seq ASC
+           LIMIT 1000`,
+          [lastDispatchedSeq],
+        );
+
+        for (const row of res.rows) {
+          const seq = Number(row.published_seq);
+          if (seq > lastDispatchedSeq) {
+            lastDispatchedSeq = seq;
+          }
+          broadcastFrame({ seq, type: row.type, payload: row.payload });
+        }
+
+        if (res.rows.length === 1000) {
+          needsAnotherFlush = true;
+        }
+      } while (needsAnotherFlush && !closing);
     } catch {
-      // Poller with missingSeqs will catch up on transient error
+      // Ignore transient DB errors; next timer/notify tick will retry
+    } finally {
+      flushing = false;
     }
   }
 
-  function scheduleNotifyFlush(): void {
-    if (closing || notifyFlushTimer) return;
-    notifyFlushTimer = setTimeout(() => {
-      notifyFlushTimer = null;
-      const p = flushNotifiedSeqs().finally(() => {
-        if (activeNotifyFlush === p) activeNotifyFlush = null;
-        if (notifiedSeqBatch.size > 0 && !closing) {
-          scheduleNotifyFlush();
-        }
+  function scheduleFlush(delayMs = 0): void {
+    if (closing || !hasAuthenticatedClients()) return;
+    if (flushing) {
+      needsAnotherFlush = true;
+      return;
+    }
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      const p = runFlushCycle().finally(() => {
+        if (activeFlushPromise === p) activeFlushPromise = null;
       });
-      activeNotifyFlush = p;
-    }, 5);
+      activeFlushPromise = p;
+    }, delayMs);
   }
+
+  const unsubscribeBus = eventBus.subscribe((frame) => {
+    // Ephemeral alerts (seq === 0, e.g. DB unreachable) bypass DB and deliver immediately
+    if (frame.seq === 0) {
+      broadcastFrame(frame);
+      return;
+    }
+    // Persistent events: wake up the commit-order publisher immediately (0ms)
+    scheduleFlush(0);
+  });
 
   function ensurePgListener(): Promise<void> {
     if (closing || listenClient) return Promise.resolve();
@@ -213,12 +183,8 @@ export function registerWebSocketServer(options: {
         }
 
         client.on('notification', (msg) => {
-          if (msg.channel !== 'kapibala_system_events' || !msg.payload) return;
-          const seq = Number(msg.payload);
-          if (Number.isInteger(seq) && seq > 0) {
-            notifiedSeqBatch.add(seq);
-            scheduleNotifyFlush();
-          }
+          if (msg.channel !== 'kapibala_system_events') return;
+          scheduleFlush(5);
         });
 
         client.on('error', () => {
@@ -256,56 +222,9 @@ export function registerWebSocketServer(options: {
     return startingListener;
   }
 
-  // F9: Exact gap-tracking poller from persistent `system_events` (catches cross-instance writes
-  // and arbitrarily delayed commits even if LISTEN blips, with zero heuristic window drops)
-  const eventPollTimer = setInterval(async () => {
-    if (closing || pollingEvents || !hasAuthenticatedClients()) return;
-
-    pollingEvents = true;
-    try {
-      await initSeqWatermarks();
-      pruneStaleGaps();
-
-      const highWater = maxSeenSeq ?? 0;
-      const trackedGaps = Array.from(missingSeqs.keys());
-
-      const res =
-        trackedGaps.length > 0
-          ? await pool.query<{
-              seq: string;
-              type: WsEventType;
-              payload: Record<string, unknown>;
-            }>(
-              `SELECT seq, type, payload
-               FROM system_events
-               WHERE seq > $1 OR seq = ANY($2::bigint[])
-               ORDER BY seq ASC
-               LIMIT 1000`,
-              [highWater, trackedGaps],
-            )
-          : await pool.query<{
-              seq: string;
-              type: WsEventType;
-              payload: Record<string, unknown>;
-            }>(
-              `SELECT seq, type, payload
-               FROM system_events
-               WHERE seq > $1
-               ORDER BY seq ASC
-               LIMIT 1000`,
-              [highWater],
-            );
-
-      for (const row of res.rows) {
-        const seq = Number(row.seq);
-        recordObservedSeq(seq);
-        broadcastFrame({ seq, type: row.type, payload: row.payload });
-      }
-    } catch {
-      // Ignore transient DB errors during periodic event poll
-    } finally {
-      pollingEvents = false;
-    }
+  // Fallback periodic poller (150ms) in case LISTEN reconnects during a brief DB blip
+  const eventPollTimer = setInterval(() => {
+    scheduleFlush(0);
   }, 150);
 
   // F12: Immediately terminate WS connections belonging to a revoked/logged-out session
@@ -359,7 +278,6 @@ export function registerWebSocketServer(options: {
       sessionId: null,
       expMs: 0,
       lastSentSeq: 0,
-      sentSeqs: new Set<number>(),
       buffer: [],
     };
     clients.add(state);
@@ -411,7 +329,10 @@ export function registerWebSocketServer(options: {
 
       try {
         await ensurePgListener();
-        await initSeqWatermarks(parsed.data.sinceSeq);
+        await publishPendingSystemEvents(pool);
+        if (lastDispatchedSeq === null) {
+          lastDispatchedSeq = await getMaxPublishedSeq();
+        }
       } catch {
         // Non-fatal; poller will retry initialization
       }
@@ -422,7 +343,9 @@ export function registerWebSocketServer(options: {
         try {
           const missed = await eventBus.getEventsSince(pool, parsed.data.sinceSeq);
           for (const frame of missed) {
-            recordObservedSeq(frame.seq);
+            if (lastDispatchedSeq === null || frame.seq > lastDispatchedSeq) {
+              lastDispatchedSeq = frame.seq;
+            }
             trackAndSend(state, frame);
           }
           state.buffer.sort((a, b) => a.seq - b.seq);
@@ -471,15 +394,15 @@ export function registerWebSocketServer(options: {
       clearTimeout(listenReconnectTimer);
       listenReconnectTimer = null;
     }
-    if (notifyFlushTimer) {
-      clearTimeout(notifyFlushTimer);
-      notifyFlushTimer = null;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
     }
     if (startingListener) {
       await startingListener.catch(() => {});
     }
-    if (activeNotifyFlush) {
-      await activeNotifyFlush.catch(() => {});
+    if (activeFlushPromise) {
+      await activeFlushPromise.catch(() => {});
     }
     if (listenClient) {
       const c = listenClient;

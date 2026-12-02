@@ -10,6 +10,7 @@ import { buildApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { runMigrations } from '../src/db/migrator.js';
 import { createPool } from '../src/db/pool.js';
+import { publishPendingSystemEvents } from '../src/events/event-bus.js';
 import { GatewayClient, GatewayError } from '../src/gateway/client.js';
 
 const baseUrl =
@@ -547,7 +548,7 @@ describe('Technical Review Fixes (F1-F12)', () => {
     }
   });
 
-  it('F9 & F12: out-of-order WS seqs & seq=0 alerts deliver cleanly, and logout immediately closes WS with 4001', async () => {
+  it('F9 & F12: seq=0 ephemeral alerts never poison monotonic WS seqs, and logout immediately closes WS with 4001', async () => {
     const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl, AGENT_URL: agentUrl });
     const app = await buildApp({ config, pool, startBackgroundWorkers: false });
     await app.listen({ port: 0, host: '127.0.0.1' });
@@ -572,14 +573,16 @@ describe('Technical Review Fixes (F1-F12)', () => {
         ws.on('error', reject);
       });
 
-      // F9: Publish out-of-order seq=12 then seq=11, plus ephemeral seq=0 alert, then seq=13
-      app.eventBus.publish({ seq: 12, type: 'message', payload: { text: '12' } });
-      app.eventBus.publish({ seq: 11, type: 'message', payload: { text: '11' } });
+      // F9: Ephemeral seq=0 alert delivers immediately and never blocks subsequent monotonic persistent events
+      await app.eventBus.recordAndPublish(pool, 'message', { text: 'first' });
       app.eventBus.publish({ seq: 0, type: 'inconsistency', payload: { kind: 'db_down' } });
-      app.eventBus.publish({ seq: 13, type: 'message', payload: { text: '13' } });
+      await app.eventBus.recordAndPublish(pool, 'message', { text: 'second' });
 
-      await waitFor(async () => (received.length >= 4 ? true : false));
-      expect(received.map((r) => r.seq)).toEqual([12, 11, 0, 13]);
+      await waitFor(async () => (received.length >= 3 ? true : false));
+      const persistentSeqs = received.filter((r) => (r.seq ?? 0) > 0).map((r) => r.seq!);
+      expect(received.some((r) => r.seq === 0 && r.type === 'inconsistency')).toBe(true);
+      expect(persistentSeqs).toHaveLength(2);
+      expect(persistentSeqs[1]).toBeGreaterThan(persistentSeqs[0]);
 
       // F12: Logging out immediately closes the already-authenticated WS with code 4001
       const closePromise = new Promise<number>((resolve) => {
@@ -874,8 +877,9 @@ describe('Technical Review Fixes (F1-F12)', () => {
           sentAt: '2026-12-02T09:00:00.000Z',
         },
       });
+      await publishPendingSystemEvents(pool);
       const seqRes = await pool.query<{ max_seq: string }>(
-        'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM system_events',
+        'SELECT COALESCE(MAX(published_seq), 0) AS max_seq FROM system_events',
       );
       const markerSeq = Number(seqRes.rows[0]?.max_seq ?? 0);
 
@@ -1045,7 +1049,7 @@ describe('Technical Review Fixes (F1-F12)', () => {
     }
   });
 
-  it('Round 3 F9: late-committing transaction (>130 intervening seqs & >3.3s delay) pushes to connected WS', async () => {
+  it('Round 3 & 4 F9: late-committing transaction (>130 intervening seqs & >3.3s delay) pushes to connected WS in STRICTLY MONOTONIC seq order', async () => {
     const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl, AGENT_URL: agentUrl });
     const app = await buildApp({ config, pool, startBackgroundWorkers: false });
     await app.listen({ port: 0, host: '127.0.0.1' });
@@ -1056,7 +1060,7 @@ describe('Technical Review Fixes (F1-F12)', () => {
     try {
       const { accessToken } = await loginAdmin(app);
       const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
-      const receivedSeqs: number[] = [];
+      const received: Array<{ seq: number; payload: Record<string, unknown> }> = [];
 
       await new Promise<void>((resolve, reject) => {
         ws.on('open', () => {
@@ -1067,53 +1071,59 @@ describe('Technical Review Fixes (F1-F12)', () => {
             seq?: number;
             type: string;
             success?: boolean;
+            payload?: Record<string, unknown>;
           };
           if (msg.type === 'auth' && msg.success) {
             resolve();
             return;
           }
-          if (typeof msg.seq === 'number') {
-            receivedSeqs.push(msg.seq);
+          if (typeof msg.seq === 'number' && msg.seq > 0) {
+            received.push({ seq: msg.seq, payload: msg.payload ?? {} });
           }
         });
         ws.on('error', reject);
       });
 
-      // 1. Open transaction on conn1, allocate seq (e.g. 82), and hold uncommitted!
+      // 1. Open transaction on conn1, insert event with early internal seq, and hold uncommitted!
       await conn1.query('BEGIN');
-      const lateIns = await conn1.query<{ seq: string }>(
+      await conn1.query(
         `INSERT INTO system_events (type, payload)
-         VALUES ('account_status_changed', '{"accountId":"acc-late","from":"idle","to":"online"}'::jsonb)
-         RETURNING seq`,
+         VALUES ('account_status_changed', '{"accountId":"acc-late","from":"idle","to":"online"}'::jsonb)`,
       );
-      const lateSeq = Number(lateIns.rows[0].seq);
 
       // 2. Commit 135 subsequent events on conn2 while conn1 is still open
-      let highestCommittedSeq = 0;
       for (let i = 0; i < 135; i += 1) {
-        const r = await conn2.query<{ seq: string }>(
+        await conn2.query(
           `INSERT INTO system_events (type, payload)
-           VALUES ('account_status_changed', $1::jsonb)
-           RETURNING seq`,
+           VALUES ('account_status_changed', $1::jsonb)`,
           [JSON.stringify({ accountId: 'acc-fast', idx: i })],
         );
-        highestCommittedSeq = Number(r.rows[0].seq);
       }
 
-      // 3. Wait until authenticated WS has already received the 135th event (seq 212+ equivalent)
+      // 3. Wait until authenticated WS has received all 135 fast events
       await waitFor(
-        async () => (receivedSeqs.includes(highestCommittedSeq) ? true : false),
+        async () => (received.some((f) => f.payload.idx === 134) ? true : false),
         3000,
       );
-      expect(receivedSeqs).not.toContain(lateSeq);
+      expect(received.some((f) => f.payload.accountId === 'acc-late')).toBe(false);
 
-      // 4. Delay > 3.3s past old lookback window, then commit conn1!
+      // 4. Delay > 3.3s, then commit conn1!
       await sleep(3350);
       await conn1.query('COMMIT');
 
-      // 5. Connected WS must still receive lateSeq without reconnecting!
-      await waitFor(async () => (receivedSeqs.includes(lateSeq) ? true : false), 2000);
-      expect(receivedSeqs).toContain(lateSeq);
+      // 5. Connected WS must receive the late-committed event WITHOUT reconnecting...
+      await waitFor(
+        async () => (received.some((f) => f.payload.accountId === 'acc-late') ? true : false),
+        2000,
+      );
+      expect(received).toHaveLength(136);
+
+      // ...AND every single delivered frame on this socket must be STRICTLY monotonically increasing!
+      for (let i = 1; i < received.length; i += 1) {
+        expect(received[i].seq).toBeGreaterThan(received[i - 1].seq);
+      }
+      // Specifically, the late-committed event (last delivered) has a strictly higher seq than idx=134!
+      expect(received[received.length - 1].payload.accountId).toBe('acc-late');
       ws.close();
     } finally {
       await conn1.query('ROLLBACK').catch(() => {});
