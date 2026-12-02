@@ -12,6 +12,7 @@
     "typecheck": "npm --workspace=@kapibala/shared run build && npm --workspace=@kapibala/backend run typecheck && npm --workspace=@kapibala/mock-gateway run typecheck && npm --workspace=@kapibala/mock-agent run typecheck && npm --workspace=@kapibala/frontend run typecheck",
     "db:migrate": "npm --workspace=@kapibala/backend run db:migrate",
     "test": "npm --workspace=@kapibala/mock-gateway run test && npm --workspace=@kapibala/mock-agent run test && npm --workspace=@kapibala/backend run test",
+    "test:e2e": "npm --workspace=@kapibala/frontend run test:e2e",
     "dev:backend": "npm --workspace=@kapibala/backend run dev",
     "dev:gateway": "npm --workspace=@kapibala/mock-gateway run dev",
     "dev:agent": "npm --workspace=@kapibala/mock-agent run dev",

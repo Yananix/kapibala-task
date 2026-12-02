@@ -105,6 +105,16 @@ npm run dev:frontend   # 5173 (自动代理 /api 和 /ws 至后端)
    - 页面会实时收到外部消息、触发 Agent 自动回复，点击右侧 **最近 Agent Runs** 可进入 **Agent 运行详情页** 逐步查看工具调用、审计结论与原始响应。
 5. 进入 **定时序列**，新建序列并填写 `vars` / `stepVars`，点击 **「预检并启动」** 查看每步变量解析结果与来源，确认启动后实时观察各步排期与执行状态。
 
+### 界面演示截图
+
+**1. 群详情实时时间线、Agent 自动回复与定时序列发出效果**
+
+![群详情实时时间线与 Agent 运行效果](docs/images/group-detail-demo.jpg)
+
+**2. 定时序列配置与 `vars` / `stepVars` 按步变量覆盖**
+
+![定时序列配置与变量覆盖](docs/images/sequence-config.png)
+
 ---
 
 ## 环境变量说明
@@ -132,7 +142,7 @@ npm run build
 npm test
 ```
 
-自动化测试会自动使用独立的 `kapibala_test` 测试库（不污染主库），覆盖 **30 个用例（9 个测试套件）**：
+自动化测试会自动使用独立的 `kapibala_test` 测试库（不污染主库），覆盖 **47 个用例（10 个测试套件）**：
 - `mock-gateway`：账号/群/邀请/提权/踢人/退群、发送不按 `clientMsgId` 去重、429/504/503、SSE 历史回放。
 - `mock-agent`：4 工具 JSON Schema 严格校验（`400 TOOLS_INVALID`）、脚本化异常与审计端点。
 - `backend`：
@@ -143,3 +153,4 @@ npm test
   - `a3-b2-groups.test.ts`：建群校验、`INVITE_NOT_READY` / `INVITE_EXPIRED` 重试、`JOIN_TIMEOUT`、`leave-all` 非群主优先与部分失败对账。
   - `a5-agent.test.ts`：默认多轮调用与待处理消息合批、S5 幂等重试不复审不双发、S6 坏 JSON/围栏/未知工具/`POLICY_DENIED`/审计 3 次失败阻断、重启沿原 `runId` 续跑。
   - `b1-sequences.test.ts`：S7 并发互斥（201/409）、S8 变量预检定位 `stepIndex` 和 `key`、空字符串语义与 `varSources`、缺失角色跳过、限流顺延、重启防雪崩。
+  - `review-fixes.test.ts`：覆盖全部稳定性与边界回归（旧回流防误匹配、SSE 乱序防复活与 DLQ 重放、租约到期自动恢复、跨实例严格单调递增 WS 推送、断线 57 条完整补发、踢人对账 503 待确认与恢复、schema 升级水位对齐等）。
