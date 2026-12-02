@@ -412,7 +412,7 @@ export class AgentService {
       [this.instanceId],
     );
     for (const row of res.rows) {
-      void this.claimAndLaunchRun(row.id);
+      void this.claimAndLaunchRun(row.id).catch(() => {});
     }
 
     const pendingGroups = await this.pool.query<{ group_id: string }>(
@@ -1744,7 +1744,9 @@ export class AgentService {
           });
           return enq.ev;
         });
-        this.eventBus.publish(msgEv);
+        if (msgEv) {
+          this.eventBus.publish(msgEv);
+        }
         this.messageService.triggerDispatch();
       } catch (err) {
         const code =

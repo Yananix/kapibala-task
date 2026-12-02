@@ -123,6 +123,7 @@ export class SequenceService {
   private readonly eventBus: EventBus;
   private schedulerTimer: NodeJS.Timeout | null = null;
   private ticking = false;
+  private recovering = false;
 
   constructor(options: {
     pool: pg.Pool;
@@ -490,7 +491,7 @@ export class SequenceService {
   }
 
   async tick(): Promise<void> {
-    if (this.ticking) return;
+    if (this.ticking || this.recovering) return;
     this.ticking = true;
     try {
       const runningRuns = await this.pool.query<{
@@ -693,9 +694,13 @@ export class SequenceService {
 
   startScheduler(intervalMs = 150): void {
     if (this.schedulerTimer) return;
+    this.recovering = true;
     void this.recoverAfterRestart()
-      .then(() => this.tick())
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        this.recovering = false;
+        void this.tick().catch(() => {});
+      });
     this.schedulerTimer = setInterval(() => {
       void this.tick().catch(() => {});
     }, intervalMs);

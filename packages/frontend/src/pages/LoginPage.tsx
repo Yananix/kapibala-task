@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { ApiClientError } from '../api/client';
 import { useAuth } from '../context/AuthContext';
@@ -10,6 +10,7 @@ export const LoginPage: React.FC = () => {
   const [password, setPassword] = useState('admin');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   if (!loading && user) {
     return <Navigate to="/accounts" replace />;
@@ -17,6 +18,8 @@ export const LoginPage: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setError(null);
     setSubmitting(true);
     try {
@@ -28,7 +31,7 @@ export const LoginPage: React.FC = () => {
       } else {
         setError('登录失败，请检查后端服务是否已启动');
       }
-    } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

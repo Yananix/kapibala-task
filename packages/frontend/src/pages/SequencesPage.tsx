@@ -94,6 +94,10 @@ function buildDefaultVarTemplates(seq: SequenceDto): { varsJson: string; stepVar
   };
 }
 
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
 /**
  * Mirrors B1 variable inheritance rules for the pre-flight preview modal.
  */
@@ -105,6 +109,7 @@ function computePreflight(
   rows: PreflightStepResult[];
   firstError: { stepIndex: number; key: string } | null;
 } {
+  const orderedSteps = [...steps].sort((a, b) => a.index - b.index);
   const currentValues: Record<string, string> = {};
   const currentSources: Record<string, string> = {};
 
@@ -119,7 +124,7 @@ function computePreflight(
   let firstError: { stepIndex: number; key: string } | null = null;
   const rows: PreflightStepResult[] = [];
 
-  for (const step of steps) {
+  for (const step of orderedSteps) {
     const overrides = stepVars[String(step.index)] ?? {};
     for (const [k, v] of Object.entries(overrides)) {
       // B1: empty string "" in stepVars means do not change for this step
@@ -177,6 +182,7 @@ export const SequencesPage: React.FC = () => {
   const [newSeqJson, setNewSeqJson] = useState(DEFAULT_SEQUENCE_JSON);
   const [showCreateSeq, setShowCreateSeq] = useState(false);
   const [creatingSeq, setCreatingSeq] = useState(false);
+  const creatingSeqRef = useRef(false);
 
   // Vars & StepVars JSON inputs (synced per selected sequence)
   const [varsJson, setVarsJson] = useState('{}');
@@ -197,6 +203,7 @@ export const SequencesPage: React.FC = () => {
   const [runId, setRunId] = useState<string | null>(null);
   const [runDetail, setRunDetail] = useState<SequenceRunDto | null>(null);
   const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
 
   const loadBase = useCallback(async () => {
     try {
@@ -230,9 +237,25 @@ export const SequencesPage: React.FC = () => {
     }
   }, []);
 
+  // Hydrate active sequence run when selecting a group that already has a running sequence
+  useEffect(() => {
+    const g = groups.find((item) => item.id === selectedGroupId);
+    if (g?.activeSequenceRunId) {
+      setRunId(g.activeSequenceRunId);
+    }
+  }, [groups, selectedGroupId]);
+
+  const isTerminalRun =
+    runDetail?.status === 'finished' ||
+    runDetail?.status === 'failed' ||
+    runDetail?.status === 'stopped';
+
   useEffect(() => {
     if (!runId) return;
+    let cancelled = false;
+    let timer: number | null = null;
     void loadRun(runId);
+
     const unsubscribe = subscribeWs((frame) => {
       if (frame.type === 'sequence_run') {
         const p = frame.payload as { runId?: string };
@@ -241,14 +264,22 @@ export const SequencesPage: React.FC = () => {
         }
       }
     });
-    const timer = window.setInterval(() => {
-      void loadRun(runId);
-    }, 1500);
-    return () => {
-      unsubscribe();
-      window.clearInterval(timer);
+
+    const schedulePoll = () => {
+      if (cancelled || isTerminalRun) return;
+      timer = window.setTimeout(async () => {
+        await loadRun(runId);
+        schedulePoll();
+      }, 1500);
     };
-  }, [runId, loadRun, subscribeWs]);
+    schedulePoll();
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [runId, isTerminalRun, loadRun, subscribeWs]);
 
   const selectedSequence = useMemo(
     () => sequences.find((s) => s.id === selectedSeqId) ?? null,
@@ -298,8 +329,40 @@ export const SequencesPage: React.FC = () => {
 
   const parsedVars = useMemo(() => {
     try {
-      const v = JSON.parse(varsJson || '{}') as Record<string, string>;
-      const sv = JSON.parse(stepVarsJson || '{}') as Record<string, Record<string, string>>;
+      const rawVars: unknown = JSON.parse(varsJson || '{}');
+      if (!isPlainObject(rawVars)) {
+        return { ok: false as const, error: 'vars 必须是 JSON 对象（例如 {"event": "周会"}）' };
+      }
+      const v: Record<string, string> = {};
+      for (const [k, val] of Object.entries(rawVars)) {
+        if (typeof val !== 'string') {
+          return { ok: false as const, error: `vars["${k}"] 的值必须是字符串` };
+        }
+        v[k] = val;
+      }
+
+      const rawStepVars: unknown = JSON.parse(stepVarsJson || '{}');
+      if (!isPlainObject(rawStepVars)) {
+        return {
+          ok: false as const,
+          error: 'stepVars 必须是 JSON 对象（例如 {"2": {"location": "共享盘"}}）',
+        };
+      }
+      const sv: Record<string, Record<string, string>> = {};
+      for (const [stepIdx, overrides] of Object.entries(rawStepVars)) {
+        if (!isPlainObject(overrides)) {
+          return { ok: false as const, error: `stepVars["${stepIdx}"] 必须是 JSON 对象` };
+        }
+        const stepObj: Record<string, string> = {};
+        for (const [k, val] of Object.entries(overrides)) {
+          if (typeof val !== 'string') {
+            return { ok: false as const, error: `stepVars["${stepIdx}"]["${k}"] 的值必须是字符串` };
+          }
+          stepObj[k] = val;
+        }
+        sv[stepIdx] = stepObj;
+      }
+
       return { ok: true as const, vars: v, stepVars: sv };
     } catch (err) {
       return {
@@ -316,19 +379,24 @@ export const SequencesPage: React.FC = () => {
 
   const handleCreateSequence = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (creatingSeq) return;
+    if (creatingSeqRef.current) return;
+    creatingSeqRef.current = true;
     setParseError(null);
     setCreatingSeq(true);
     try {
-      const body = JSON.parse(newSeqJson) as { name?: unknown; steps?: unknown };
-      const trimmedName = typeof body?.name === 'string' ? body.name.trim() : '';
+      const parsed: unknown = JSON.parse(newSeqJson);
+      if (!isPlainObject(parsed)) {
+        setParseError('序列定义必须是 JSON 对象');
+        return;
+      }
+      const trimmedName = typeof parsed.name === 'string' ? parsed.name.trim() : '';
       if (trimmedName && sequences.some((s) => s.name.trim() === trimmedName)) {
         setParseError(`已存在同名序列「${trimmedName}」，请修改名称后再保存`);
         return;
       }
       const created = await apiRequest<{ id: string }>('/api/sequences', {
         method: 'POST',
-        body: { ...body, name: trimmedName },
+        body: { ...parsed, name: trimmedName },
       });
       setShowCreateSeq(false);
       await loadBase();
@@ -346,6 +414,7 @@ export const SequencesPage: React.FC = () => {
         );
       }
     } finally {
+      creatingSeqRef.current = false;
       setCreatingSeq(false);
     }
   };
@@ -361,7 +430,8 @@ export const SequencesPage: React.FC = () => {
   };
 
   const handleStartRun = async () => {
-    if (!selectedGroupId || !selectedSeqId || !parsedVars.ok) return;
+    if (!selectedGroupId || !selectedSeqId || !parsedVars.ok || startingRef.current) return;
+    startingRef.current = true;
     setStarting(true);
     setServerError(null);
     try {
@@ -391,6 +461,7 @@ export const SequencesPage: React.FC = () => {
         setServerError({ code: 'ERROR', message: '启动序列失败' });
       }
     } finally {
+      startingRef.current = false;
       setStarting(false);
     }
   };

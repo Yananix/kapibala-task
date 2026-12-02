@@ -17,6 +17,7 @@ const AuthMessageSchema = z.object({
 interface ClientState {
   ws: WebSocket;
   authenticated: boolean;
+  authenticating: boolean;
   replaying: boolean;
   sessionId: string | null;
   expMs: number;
@@ -253,7 +254,7 @@ export function registerWebSocketServer(options: {
     try {
       const res = await pool.query<{ id: string }>(
         `SELECT id FROM auth_sessions
-         WHERE id = ANY($1::uuid[]) AND revoked_at IS NOT NULL`,
+         WHERE id = ANY($1::text[]) AND revoked_at IS NOT NULL`,
         [Array.from(activeSessionIds)],
       );
       if (res.rows.length > 0) {
@@ -274,6 +275,7 @@ export function registerWebSocketServer(options: {
     const state: ClientState = {
       ws,
       authenticated: false,
+      authenticating: false,
       replaying: false,
       sessionId: null,
       expMs: 0,
@@ -290,9 +292,10 @@ export function registerWebSocketServer(options: {
     }, 10_000);
 
     ws.on('message', async (raw) => {
-      if (state.authenticated) {
+      if (state.authenticated || state.authenticating) {
         return;
       }
+      state.authenticating = true;
 
       let parsedJson: unknown;
       try {

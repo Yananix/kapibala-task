@@ -30,6 +30,7 @@ interface AuthContextValue {
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+let alertUid = 0;
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserInfo | null>(null);
@@ -60,7 +61,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const p = frame.payload as { kind?: string; ref?: string; message?: string };
         setAlerts((prev) => [
           {
-            id: `ws-${frame.seq}`,
+            id: `ws-${frame.seq}-${++alertUid}`,
             level: 'error',
             title: `数据不一致告警 (${p.kind ?? 'unknown'})`,
             detail: `${p.ref ? `[${p.ref}] ` : ''}${p.message ?? ''}`,
@@ -72,7 +73,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const p = frame.payload as { accountId?: string; status?: string };
         setAlerts((prev) => [
           {
-            id: `ws-${frame.seq}`,
+            id: `ws-${frame.seq}-${++alertUid}`,
             level: 'warning',
             title: `账号进入终态: ${p.accountId ?? ''}`,
             detail: `当前状态已变更为 ${p.status ?? ''}，已从全部群移出并取消排队消息。`,

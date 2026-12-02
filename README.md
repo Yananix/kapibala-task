@@ -129,6 +129,9 @@ npm run dev:frontend   # 5173 (自动代理 /api 和 /ws 至后端)
 | `AGENT_TURN_TIMEOUT_MS` | `12000` | Agent 单轮 `/agent/turn` 超时毫秒数（10–15s） |
 | `POSTGRES_PORT` | `5432` | Docker Compose 映射的宿主机 PG 端口 |
 | `FRONTEND_PORT` | `5173` | Docker Compose 映射的宿主机前端端口 |
+| `GATEWAY_PORT` | `4001` | Docker Compose 映射的 Mock Gateway 端口 |
+| `AGENT_PORT` | `4002` | Docker Compose 映射的 Mock Agent 端口 |
+| `COOKIE_SECURE` | `false` | 是否为 Refresh Cookie 启用 `Secure` 标记（HTTPS 生产环境建议 `true`） |
 
 ---
 

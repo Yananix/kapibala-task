@@ -3,9 +3,14 @@ import pg from 'pg';
 const { Pool } = pg;
 
 export function createPool(databaseUrl: string): pg.Pool {
-  return new Pool({
+  const pool = new Pool({
     connectionString: databaseUrl,
   });
+  pool.on('error', (err) => {
+    // Prevent idle client disconnects from crashing the Node.js process as an unhandled 'error' event
+    console.error('[pg-pool] Unexpected idle client error:', err.message);
+  });
+  return pool;
 }
 
 export async function withTransaction<T>(

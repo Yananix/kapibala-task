@@ -1149,9 +1149,9 @@ describe('Technical Review Fixes (F1-F12)', () => {
     );
     await pool.query("SELECT setval(pg_get_serial_sequence('system_events', 'seq'), 20, true)");
 
-    // Run migrations 010 + 011 (schema 9 -> 11)
+    // Run migrations from schema 9 -> latest (including 010 + 011)
     const migRes = await runMigrations(pool);
-    expect(migRes.applied).toEqual([10, 11]);
+    expect(migRes.applied).toEqual(expect.arrayContaining([10, 11]));
 
     // Insert a brand-new event after upgrade
     await pool.query(

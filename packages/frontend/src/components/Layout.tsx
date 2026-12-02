@@ -1,14 +1,24 @@
-import React from 'react';
+import React, { useRef, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
 export const Layout: React.FC = () => {
   const { user, isAdmin, wsStatus, alerts, dismissAlert, logout } = useAuth();
   const navigate = useNavigate();
+  const [loggingOut, setLoggingOut] = useState(false);
+  const loggingOutRef = useRef(false);
 
   const handleLogout = async () => {
-    await logout();
-    navigate('/login', { replace: true });
+    if (loggingOutRef.current) return;
+    loggingOutRef.current = true;
+    setLoggingOut(true);
+    try {
+      await logout();
+      navigate('/login', { replace: true });
+    } finally {
+      loggingOutRef.current = false;
+      setLoggingOut(false);
+    }
   };
 
   const navClass = ({ isActive }: { isActive: boolean }) =>
@@ -69,10 +79,11 @@ export const Layout: React.FC = () => {
 
             <button
               type="button"
-              onClick={handleLogout}
-              className="px-3 py-1.5 rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-medium cursor-pointer"
+              disabled={loggingOut}
+              onClick={() => void handleLogout()}
+              className="px-3 py-1.5 rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 disabled:opacity-50 text-xs font-medium cursor-pointer"
             >
-              退出登录
+              {loggingOut ? '退出中...' : '退出登录'}
             </button>
           </div>
         </div>

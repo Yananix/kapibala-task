@@ -27,6 +27,11 @@ export class PlatformWsClient {
 
   stop(): void {
     this.active = false;
+    this.lastSeq = 0;
+    this.contiguousSeq = 0;
+    this.gapDetectedAt = 0;
+    this.hasAuthenticatedOnce = false;
+    this.seenSeqs.clear();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -66,6 +71,7 @@ export class PlatformWsClient {
     if (!this.active) return;
     const token = getAccessToken();
     if (!token) {
+      this.active = false;
       this.setStatus('disconnected');
       return;
     }
@@ -105,11 +111,12 @@ export class PlatformWsClient {
             this.hasAuthenticatedOnce = true;
             this.setStatus('connected');
           } else {
-            // Try refreshing token on auth failure
+            // Try refreshing token on auth failure; close either way so stale socket does not linger
             void refreshAccessToken().then((refreshed) => {
-              if (refreshed && this.active) {
-                ws.close();
+              if (!refreshed) {
+                this.active = false;
               }
+              ws.close();
             });
           }
           return;

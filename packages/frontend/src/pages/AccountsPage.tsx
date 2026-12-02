@@ -1,5 +1,5 @@
 import { isAllowedAccountTransition, type AccountStatus } from '@kapibala/shared';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiClientError, apiRequest } from '../api/client';
 import type { AccountDto } from '../api/types';
 import { useAuth } from '../context/AuthContext';
@@ -17,8 +17,15 @@ export const AccountsPage: React.FC = () => {
   const { isAdmin, subscribeWs } = useAuth();
   const [accounts, setAccounts] = useState<AccountDto[]>([]);
   const [loading, setLoading] = useState(true);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const busyRef = useRef<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
+
+  const markBusy = (id: string, busy: boolean) => {
+    if (busy) busyRef.current.add(id);
+    else busyRef.current.delete(id);
+    setBusyIds(new Set(busyRef.current));
+  };
 
   const loadAccounts = useCallback(async () => {
     try {
@@ -45,7 +52,8 @@ export const AccountsPage: React.FC = () => {
   }, [subscribeWs, loadAccounts]);
 
   const handleConnect = async (account: AccountDto) => {
-    setBusyId(account.id);
+    if (busyRef.current.has(account.id)) return;
+    markBusy(account.id, true);
     setError(null);
     try {
       await apiRequest(`/api/accounts/${encodeURIComponent(account.id)}/connect`, {
@@ -55,12 +63,13 @@ export const AccountsPage: React.FC = () => {
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '连接失败');
     } finally {
-      setBusyId(null);
+      markBusy(account.id, false);
     }
   };
 
   const handleTransition = async (account: AccountDto, to: AccountStatus) => {
-    setBusyId(account.id);
+    if (busyRef.current.has(account.id)) return;
+    markBusy(account.id, true);
     setError(null);
     try {
       await apiRequest(`/api/accounts/${encodeURIComponent(account.id)}/transition`, {
@@ -72,7 +81,7 @@ export const AccountsPage: React.FC = () => {
       setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '状态更新失败');
       await loadAccounts();
     } finally {
-      setBusyId(null);
+      markBusy(account.id, false);
     }
   };
 
@@ -135,7 +144,7 @@ export const AccountsPage: React.FC = () => {
                   isAllowedAccountTransition(acc.status, 'online');
                 const canDisconnect = isAllowedAccountTransition(acc.status, 'disconnected');
                 const canRelease = isAllowedAccountTransition(acc.status, 'idle');
-                const isBusy = busyId === acc.id;
+                const isBusy = busyIds.has(acc.id);
 
                 return (
                   <tr key={acc.id} className="hover:bg-slate-50/70">

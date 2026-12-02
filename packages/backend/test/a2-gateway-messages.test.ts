@@ -427,4 +427,61 @@ describe('A2 Gateway Messaging, SSE Consumer & A4 Cursor Pagination', () => {
       await app.close();
     }
   });
+
+  it('enforces clientMsgId idempotency on POST /api/groups/:id/send without duplicate sends', async () => {
+    const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl });
+    const app = await buildApp({ config, pool });
+
+    try {
+      const adminToken = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/auth/login',
+          payload: { username: 'admin', password: 'admin' },
+        })
+      ).json().accessToken as string;
+
+      const gwGroupId = await seedActiveGroup(app, adminToken);
+      const clientMsgId = 'idem-send-001';
+
+      const [r1, r2] = await Promise.all([
+        app.inject({
+          method: 'POST',
+          url: '/api/groups/g-1/send',
+          headers: { authorization: `Bearer ${adminToken}` },
+          payload: { accountId: 'acc-1', text: '幂等消息', clientMsgId },
+        }),
+        app.inject({
+          method: 'POST',
+          url: '/api/groups/g-1/send',
+          headers: { authorization: `Bearer ${adminToken}` },
+          payload: { accountId: 'acc-1', text: '幂等消息', clientMsgId },
+        }),
+      ]);
+
+      expect(r1.statusCode).toBe(202);
+      expect(r2.statusCode).toBe(202);
+      expect(r1.json().clientMsgId).toBe(clientMsgId);
+      expect(r2.json().clientMsgId).toBe(clientMsgId);
+
+      // Different payload with the same clientMsgId must return 409 IDEMPOTENCY_CONFLICT
+      const conflictRes = await app.inject({
+        method: 'POST',
+        url: '/api/groups/g-1/send',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { accountId: 'acc-1', text: '不同内容', clientMsgId },
+      });
+      expect(conflictRes.statusCode).toBe(409);
+      expect(conflictRes.json().error.code).toBe('IDEMPOTENCY_CONFLICT');
+
+      await waitFor(async () => {
+        const msg = await app.messageService.getMessageByClientMsgId(clientMsgId);
+        return msg?.deliveryStatus === 'sent' ? msg : false;
+      });
+      await sleep(150);
+      expect(gateway.getSentMessageCount(gwGroupId)).toBe(1);
+    } finally {
+      await app.close();
+    }
+  });
 });

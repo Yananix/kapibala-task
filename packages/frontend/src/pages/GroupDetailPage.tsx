@@ -70,6 +70,8 @@ export const GroupDetailPage: React.FC = () => {
   const groupId = id ?? '';
   const { isAdmin, wsStatus, subscribeWs } = useAuth();
   const hadDisconnectRef = useRef(false);
+  const activeGroupIdRef = useRef(groupId);
+  activeGroupIdRef.current = groupId;
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const prevNewestKeyRef = useRef<string | null>(null);
   const stickToBottomRef = useRef(true);
@@ -82,17 +84,27 @@ export const GroupDetailPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null as string | null);
 
-  // Send message state
+  // Send message state (with stable per-draft clientMsgId & synchronous double-submit guard)
   const [senderAccountId, setSenderAccountId] = useState('');
   const [messageText, setMessageText] = useState('');
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const draftClientMsgIdRef = useRef<string | null>(null);
+
+  // Toggle & leave-all guards
+  const [togglingFields, setTogglingFields] = useState<Set<string>>(() => new Set());
+  const togglingRef = useRef<Set<string>>(new Set());
+  const [leaving, setLeaving] = useState(false);
+  const leavingRef = useRef(false);
 
   // Leave-all job
   const [leaveJob, setLeaveJob] = useState<{ jobId: string; job: JobDto } | null>(null);
 
   const loadGroup = useCallback(async () => {
     if (!groupId) return;
-    const g = await apiRequest<GroupDto>(`/api/groups/${encodeURIComponent(groupId)}`);
+    const reqGroupId = groupId;
+    const g = await apiRequest<GroupDto>(`/api/groups/${encodeURIComponent(reqGroupId)}`);
+    if (activeGroupIdRef.current !== reqGroupId) return;
     setGroup(g);
     setSenderAccountId((prev) => {
       if (prev && g.members.some((m) => m.accountId === prev)) return prev;
@@ -102,17 +114,16 @@ export const GroupDetailPage: React.FC = () => {
 
   const loadLatestMessages = useCallback(async () => {
     if (!groupId) return;
+    const reqGroupId = groupId;
     const page = await apiRequest<MessagesPageDto>(
-      `/api/groups/${encodeURIComponent(groupId)}/messages?limit=50`,
+      `/api/groups/${encodeURIComponent(reqGroupId)}/messages?limit=50`,
     );
+    if (activeGroupIdRef.current !== reqGroupId) return;
     setMessages((prev) => {
       if (prev.length === 0) {
         setNextCursor(page.nextCursor);
         return page.items;
       }
-      // F7: If page.nextCursor exists and the oldest item on this page was not already present in
-      // prev (meaning >50 messages arrived across a gap not covered by WS replay), expose nextCursor
-      // so the「加载更早」button appears and older batches remain reachable!
       if (page.nextCursor && page.items.length > 0) {
         const prevKeys = new Set(prev.map(messageKey));
         const oldestInPage = page.items[page.items.length - 1];
@@ -126,17 +137,25 @@ export const GroupDetailPage: React.FC = () => {
 
   const loadAgentRuns = useCallback(async () => {
     if (!groupId) return;
+    const reqGroupId = groupId;
     const runs = await apiRequest<AgentRunDto[]>(
-      `/api/groups/${encodeURIComponent(groupId)}/agent-runs`,
+      `/api/groups/${encodeURIComponent(reqGroupId)}/agent-runs`,
     );
+    if (activeGroupIdRef.current !== reqGroupId) return;
     setAgentRuns(runs);
   }, [groupId]);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setGroup(null);
     setMessages([]);
+    setAgentRuns([]);
+    setLeaveJob(null);
+    setMessageText('');
+    setError(null);
     setNextCursor(null);
+    draftClientMsgIdRef.current = null;
     hadDisconnectRef.current = false;
     prevNewestKeyRef.current = null;
     stickToBottomRef.current = true;
@@ -167,9 +186,9 @@ export const GroupDetailPage: React.FC = () => {
     }
     if (hadDisconnectRef.current) {
       hadDisconnectRef.current = false;
-      void loadGroup();
-      void loadAgentRuns();
-      void loadLatestMessages();
+      void loadGroup().catch(() => {});
+      void loadAgentRuns().catch(() => {});
+      void loadLatestMessages().catch(() => {});
     }
   }, [wsStatus, loading, loadGroup, loadAgentRuns, loadLatestMessages]);
 
@@ -211,56 +230,76 @@ export const GroupDetailPage: React.FC = () => {
           };
           setMessages((prev) => mergeMessages(prev, [dto]));
         } else {
-          void loadLatestMessages();
+          void loadLatestMessages().catch(() => {});
         }
       } else if (frame.type === 'agent_run' && (!evGroupId || evGroupId === groupId)) {
-        void loadAgentRuns();
-        void loadGroup();
+        void loadAgentRuns().catch(() => {});
+        void loadGroup().catch(() => {});
       } else if (
         frame.type === 'account_terminal' ||
         (frame.type === 'sequence_run' && evGroupId === groupId)
       ) {
-        void loadGroup();
+        void loadGroup().catch(() => {});
       }
     });
   }, [subscribeWs, groupId, loadLatestMessages, loadAgentRuns, loadGroup]);
 
-  // Poll leave-all job
+  // Poll leave-all job without overlapping requests
+  const leaveJobId = leaveJob?.jobId ?? null;
+  const leaveJobRunning = leaveJob?.job.status === 'running';
   useEffect(() => {
-    if (!leaveJob || leaveJob.job.status !== 'running') return;
-    const timer = window.setInterval(async () => {
+    if (!leaveJobId || !leaveJobRunning) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const poll = async () => {
       try {
-        const job = await apiRequest<JobDto>(`/api/jobs/${encodeURIComponent(leaveJob.jobId)}`);
-        setLeaveJob({ jobId: leaveJob.jobId, job });
+        const job = await apiRequest<JobDto>(`/api/jobs/${encodeURIComponent(leaveJobId)}`);
+        if (cancelled) return;
+        setLeaveJob({ jobId: leaveJobId, job });
         if (job.status !== 'running') {
-          window.clearInterval(timer);
-          void loadGroup();
+          void loadGroup().catch(() => {});
+          return;
         }
       } catch {
-        window.clearInterval(timer);
+        // Keep polling on transient network error
       }
-    }, 500);
-    return () => window.clearInterval(timer);
-  }, [leaveJob, loadGroup]);
+      if (!cancelled) {
+        timer = window.setTimeout(() => void poll(), 500);
+      }
+    };
+    timer = window.setTimeout(() => void poll(), 500);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [leaveJobId, leaveJobRunning, loadGroup]);
 
   const handleLoadOlder = async () => {
     if (!nextCursor || loadingOlder) return;
+    const reqGroupId = groupId;
     setLoadingOlder(true);
     try {
       const page = await apiRequest<MessagesPageDto>(
-        `/api/groups/${encodeURIComponent(groupId)}/messages?before=${encodeURIComponent(nextCursor)}&limit=50`,
+        `/api/groups/${encodeURIComponent(reqGroupId)}/messages?before=${encodeURIComponent(nextCursor)}&limit=50`,
       );
+      if (activeGroupIdRef.current !== reqGroupId) return;
       setMessages((prev) => mergeMessages(prev, page.items));
       setNextCursor(page.nextCursor);
     } catch (err) {
-      setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '加载更早消息失败');
+      if (activeGroupIdRef.current === reqGroupId) {
+        setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '加载更早消息失败');
+      }
     } finally {
-      setLoadingOlder(false);
+      if (activeGroupIdRef.current === reqGroupId) {
+        setLoadingOlder(false);
+      }
     }
   };
 
   const handleToggleSetting = async (field: 'agentEnabled' | 'autoKickEnabled') => {
-    if (!group) return;
+    if (!group || togglingRef.current.has(field)) return;
+    togglingRef.current.add(field);
+    setTogglingFields(new Set(togglingRef.current));
     try {
       await apiRequest(`/api/groups/${encodeURIComponent(group.id)}`, {
         method: 'PATCH',
@@ -269,30 +308,51 @@ export const GroupDetailPage: React.FC = () => {
       await loadGroup();
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '更新设置失败');
+    } finally {
+      togglingRef.current.delete(field);
+      setTogglingFields(new Set(togglingRef.current));
     }
   };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!senderAccountId || !messageText.trim()) return;
+    const trimmed = messageText.trim();
+    if (!senderAccountId || !trimmed || sendingRef.current) return;
+    sendingRef.current = true;
     setSending(true);
     setError(null);
+    if (!draftClientMsgIdRef.current) {
+      draftClientMsgIdRef.current =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+    const clientMsgId = draftClientMsgIdRef.current;
     try {
       await apiRequest(`/api/groups/${encodeURIComponent(groupId)}/send`, {
         method: 'POST',
-        body: { accountId: senderAccountId, text: messageText.trim() },
+        body: { accountId: senderAccountId, text: trimmed, clientMsgId },
       });
+      draftClientMsgIdRef.current = null;
       setMessageText('');
       await loadLatestMessages();
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '发送消息失败');
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
 
   const handleLeaveAll = async () => {
-    if (!group) return;
+    if (!group || leavingRef.current || leaveJob?.job.status === 'running' || group.status === 'left') {
+      return;
+    }
+    if (!window.confirm('确认让该群内所有己方账号全员退群 (leave-all) 吗？此操作不可撤销。')) {
+      return;
+    }
+    leavingRef.current = true;
+    setLeaving(true);
     setError(null);
     try {
       const { jobId } = await apiRequest<{ jobId: string }>(
@@ -302,6 +362,9 @@ export const GroupDetailPage: React.FC = () => {
       setLeaveJob({ jobId, job: { status: 'running', errors: [] } });
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '退群任务提交失败');
+    } finally {
+      leavingRef.current = false;
+      setLeaving(false);
     }
   };
 
@@ -363,8 +426,9 @@ export const GroupDetailPage: React.FC = () => {
             <>
               <button
                 type="button"
+                disabled={togglingFields.has('agentEnabled')}
                 onClick={() => void handleToggleSetting('agentEnabled')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border disabled:opacity-50 cursor-pointer ${
                   group.agentEnabled
                     ? 'bg-indigo-600 text-white border-indigo-600'
                     : 'bg-white text-slate-700 border-slate-300'
@@ -374,8 +438,9 @@ export const GroupDetailPage: React.FC = () => {
               </button>
               <button
                 type="button"
+                disabled={togglingFields.has('autoKickEnabled')}
                 onClick={() => void handleToggleSetting('autoKickEnabled')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border disabled:opacity-50 cursor-pointer ${
                   group.autoKickEnabled
                     ? 'bg-amber-600 text-white border-amber-600'
                     : 'bg-white text-slate-700 border-slate-300'
@@ -385,10 +450,11 @@ export const GroupDetailPage: React.FC = () => {
               </button>
               <button
                 type="button"
+                disabled={leaving || leaveJob?.job.status === 'running' || group.status === 'left'}
                 onClick={() => void handleLeaveAll()}
-                className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 cursor-pointer"
+                className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 disabled:opacity-50 cursor-pointer"
               >
-                全员退群 (leave-all)
+                {leaving || leaveJob?.job.status === 'running' ? '退群中...' : '全员退群 (leave-all)'}
               </button>
             </>
           )}
@@ -508,8 +574,12 @@ export const GroupDetailPage: React.FC = () => {
             >
               <select
                 value={senderAccountId}
-                onChange={(e) => setSenderAccountId(e.target.value)}
-                className="px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-xs font-mono"
+                disabled={sending}
+                onChange={(e) => {
+                  setSenderAccountId(e.target.value);
+                  draftClientMsgIdRef.current = null;
+                }}
+                className="px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-xs font-mono disabled:opacity-50"
                 required
               >
                 <option value="">选择发送账号</option>
@@ -524,9 +594,13 @@ export const GroupDetailPage: React.FC = () => {
               <input
                 type="text"
                 value={messageText}
-                onChange={(e) => setMessageText(e.target.value)}
+                disabled={sending}
+                onChange={(e) => {
+                  setMessageText(e.target.value);
+                  draftClientMsgIdRef.current = null;
+                }}
                 placeholder="输入要发送的消息内容..."
-                className="flex-1 px-3 py-2 border border-slate-300 rounded-lg bg-white text-sm focus:outline-none focus:ring-2 focus:ring-slate-900"
+                className="flex-1 px-3 py-2 border border-slate-300 rounded-lg bg-white text-sm focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:opacity-50"
               />
               <button
                 type="submit"

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ApiClientError, apiRequest } from '../api/client';
 import type { AgentRunDto } from '../api/types';
@@ -7,6 +7,8 @@ import { useAuth } from '../context/AuthContext';
 export const AgentRunDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const runId = id ?? '';
+  const activeRunIdRef = useRef(runId);
+  activeRunIdRef.current = runId;
   const { subscribeWs } = useAuth();
 
   const [run, setRun] = useState<AgentRunDto | null>(null);
@@ -16,18 +18,27 @@ export const AgentRunDetailPage: React.FC = () => {
 
   const loadRun = useCallback(async () => {
     if (!runId) return;
+    const reqRunId = runId;
     try {
-      const data = await apiRequest<AgentRunDto>(`/api/agent-runs/${encodeURIComponent(runId)}`);
+      const data = await apiRequest<AgentRunDto>(`/api/agent-runs/${encodeURIComponent(reqRunId)}`);
+      if (activeRunIdRef.current !== reqRunId) return;
       setRun(data);
       setError(null);
     } catch (err) {
+      if (activeRunIdRef.current !== reqRunId) return;
       setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '加载 Agent 运行详情失败');
     } finally {
-      setLoading(false);
+      if (activeRunIdRef.current === reqRunId) {
+        setLoading(false);
+      }
     }
   }, [runId]);
 
   useEffect(() => {
+    setLoading(true);
+    setRun(null);
+    setError(null);
+    setExpandedRaw({});
     void loadRun();
   }, [loadRun]);
 

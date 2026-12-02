@@ -177,7 +177,7 @@ export class MessageService {
       text: string;
       clientMsgId?: string;
     },
-  ): Promise<{ clientMsgId: string; ev: WsEventFrame }> {
+  ): Promise<{ clientMsgId: string; ev: WsEventFrame | null }> {
     const { groupId, accountId, text } = params;
     const clientMsgId = params.clientMsgId ?? randomUUID();
 
@@ -229,9 +229,34 @@ export class MessageService {
          is_own, text, sent_at, delivery_status
        )
        VALUES ($1, $2, $3, $4, TRUE, $5, NOW(), 'queued')
+       ON CONFLICT (client_msg_id) DO NOTHING
        RETURNING sent_at`,
       [groupId, clientMsgId, accountId, senderPlatformUserId, text],
     );
+
+    if (ins.rowCount === 0) {
+      const existingRes = await client.query<{
+        group_id: string;
+        sender_account_id: string | null;
+        text: string;
+      }>(
+        'SELECT group_id, sender_account_id, text FROM messages WHERE client_msg_id = $1',
+        [clientMsgId],
+      );
+      const existing = existingRes.rows[0];
+      if (
+        existing &&
+        existing.group_id === groupId &&
+        existing.sender_account_id === accountId &&
+        existing.text === text
+      ) {
+        return { clientMsgId, ev: null };
+      }
+      throw Errors.conflict(
+        'IDEMPOTENCY_CONFLICT',
+        `clientMsgId ${clientMsgId} was already used with a different payload`,
+      );
+    }
 
     const ev = await recordEvent(
       client,
@@ -258,7 +283,9 @@ export class MessageService {
     clientMsgId?: string;
   }): Promise<{ clientMsgId: string }> {
     const result = await withTransaction(this.pool, (client) => this.enqueueSendInTx(client, params));
-    this.eventBus.publish(result.ev);
+    if (result.ev) {
+      this.eventBus.publish(result.ev);
+    }
     void this.processOutboundQueue().catch(() => {});
     return { clientMsgId: result.clientMsgId };
   }

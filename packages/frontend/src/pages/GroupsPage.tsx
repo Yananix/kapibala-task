@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiClientError, apiRequest } from '../api/client';
 import type { AccountDto, GroupDto, JobDto } from '../api/types';
@@ -16,6 +16,7 @@ export const GroupsPage: React.FC = () => {
   const [creatorId, setCreatorId] = useState('');
   const [memberIds, setMemberIds] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
+  const creatingRef = useRef(false);
   const [activeJob, setActiveJob] = useState<{ jobId: string; job: JobDto } | null>(null);
 
   const loadData = useCallback(async () => {
@@ -28,11 +29,7 @@ export const GroupsPage: React.FC = () => {
       setAccounts(aData);
       setError(null);
     } catch (err) {
-      setError(
-        err instanceof ApiClientError
-          ? `${err.code}: ${err.message}`
-          : '加载群组失败（后端群组接口将在 Task 6 接入）',
-      );
+      setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '加载群组失败');
     } finally {
       setLoading(false);
     }
@@ -42,23 +39,35 @@ export const GroupsPage: React.FC = () => {
     void loadData();
   }, [loadData]);
 
-  // Poll active create-group job
+  // Poll active create-group job without overlapping requests
+  const activeJobId = activeJob?.jobId ?? null;
+  const activeJobRunning = activeJob?.job.status === 'running';
   useEffect(() => {
-    if (!activeJob || activeJob.job.status !== 'running') return;
-    const timer = window.setInterval(async () => {
+    if (!activeJobId || !activeJobRunning) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const poll = async () => {
       try {
-        const job = await apiRequest<JobDto>(`/api/jobs/${encodeURIComponent(activeJob.jobId)}`);
-        setActiveJob({ jobId: activeJob.jobId, job });
+        const job = await apiRequest<JobDto>(`/api/jobs/${encodeURIComponent(activeJobId)}`);
+        if (cancelled) return;
+        setActiveJob({ jobId: activeJobId, job });
         if (job.status !== 'running') {
-          window.clearInterval(timer);
           void loadData();
+          return;
         }
       } catch {
-        window.clearInterval(timer);
+        // Keep polling on transient network error
       }
-    }, 500);
-    return () => window.clearInterval(timer);
-  }, [activeJob, loadData]);
+      if (!cancelled) {
+        timer = window.setTimeout(() => void poll(), 500);
+      }
+    };
+    timer = window.setTimeout(() => void poll(), 500);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [activeJobId, activeJobRunning, loadData]);
 
   const onlineAccounts = accounts.filter((a) => a.status === 'online');
 
@@ -68,6 +77,8 @@ export const GroupsPage: React.FC = () => {
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creatingRef.current) return;
+    creatingRef.current = true;
     setCreating(true);
     setError(null);
     try {
@@ -82,6 +93,7 @@ export const GroupsPage: React.FC = () => {
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : '创建群组失败');
     } finally {
+      creatingRef.current = false;
       setCreating(false);
     }
   };

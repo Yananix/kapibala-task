@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { GroupMemberRole, GroupStatus, JobStatus } from '@kapibala/shared';
 import type pg from 'pg';
+import { withTransaction } from '../db/pool.js';
 import { Errors } from '../errors.js';
 import { GatewayClient, GatewayError } from '../gateway/client.js';
 import type { GatewaySseConsumer } from '../gateway/sse-consumer.js';
@@ -125,10 +126,11 @@ export class GroupService {
 
   private trackJob(jobId: string, promise: Promise<void>): void {
     this.activeJobIds.add(jobId);
-    this.activeJobPromises.add(promise);
-    void promise.finally(() => {
+    const safePromise = promise.catch(() => {});
+    this.activeJobPromises.add(safePromise);
+    void safePromise.finally(() => {
       this.activeJobIds.delete(jobId);
-      this.activeJobPromises.delete(promise);
+      this.activeJobPromises.delete(safePromise);
     });
   }
 
@@ -759,10 +761,18 @@ export class GroupService {
       }
 
       if (errors.length === 0 && verifiedConsistent) {
-        await this.pool.query(
-          "UPDATE groups SET status = 'left', updated_at = NOW() WHERE id = $1",
-          [group.id],
-        );
+        await withTransaction(this.pool, async (client) => {
+          await client.query(
+            "UPDATE groups SET status = 'left', updated_at = NOW() WHERE id = $1",
+            [group.id],
+          );
+          await client.query(
+            `UPDATE messages
+             SET delivery_status = 'cancelled', fail_code = 'GROUP_UNREACHABLE', updated_at = NOW()
+             WHERE group_id = $1 AND delivery_status = 'queued'`,
+            [group.id],
+          );
+        });
       }
 
       const status: JobStatus = errors.length > 0 ? 'failed' : 'finished';

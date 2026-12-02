@@ -5,6 +5,7 @@ import type { MessageService } from '../messages/message-service.js';
 const SendMessageBodySchema = z.object({
   accountId: z.string().min(1),
   text: z.string().min(1),
+  clientMsgId: z.string().trim().min(1).max(128).optional(),
 });
 
 export function registerMessageRoutes(options: {
@@ -21,10 +22,15 @@ export function registerMessageRoutes(options: {
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const body = SendMessageBodySchema.parse(request.body);
+      const headerKey =
+        typeof request.headers['idempotency-key'] === 'string'
+          ? request.headers['idempotency-key'].trim() || undefined
+          : undefined;
       const result = await messageService.enqueueSend({
         groupId: id,
         accountId: body.accountId,
         text: body.text,
+        clientMsgId: body.clientMsgId ?? headerKey,
       });
       return reply.status(202).send(result);
     },
