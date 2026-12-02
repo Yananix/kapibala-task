@@ -1139,6 +1139,12 @@ describe('Technical Review Fixes (F1-F12)', () => {
     await pool.query('DROP INDEX IF EXISTS uq_system_events_published_seq');
     await pool.query('ALTER TABLE system_events DROP COLUMN IF EXISTS published_seq');
     await pool.query('DROP SEQUENCE IF EXISTS system_events_published_seq');
+    await pool.query('DROP INDEX IF EXISTS uq_sequences_name');
+    await pool.query(
+      'ALTER TABLE sequences DROP COLUMN IF EXISTS vars, DROP COLUMN IF EXISTS step_vars, DROP COLUMN IF EXISTS default_vars, DROP COLUMN IF EXISTS default_step_vars',
+    );
+    await pool.query('DROP INDEX IF EXISTS uq_jobs_type_idempotency_key');
+    await pool.query('ALTER TABLE jobs DROP COLUMN IF EXISTS idempotency_key');
     await pool.query('DELETE FROM schema_migrations WHERE version >= 10');
 
     await pool.query('TRUNCATE TABLE system_events RESTART IDENTITY');
@@ -1152,6 +1158,17 @@ describe('Technical Review Fixes (F1-F12)', () => {
     // Run migrations from schema 9 -> latest (including 010 + 011)
     const migRes = await runMigrations(pool);
     expect(migRes.applied).toEqual(expect.arrayContaining([10, 11]));
+
+    // Verify databases that previously ran 52b994c's variant of migration 14 can upgrade cleanly to 15
+    await pool.query('DELETE FROM schema_migrations WHERE version >= 15');
+    await pool.query('DROP INDEX IF EXISTS uq_jobs_type_idempotency_key');
+    await pool.query('ALTER TABLE jobs DROP COLUMN IF EXISTS idempotency_key');
+    await pool.query(
+      'UPDATE schema_migrations SET checksum = $1 WHERE version = 14',
+      ['1dbd7194c190c131e66303612b698468f3fdb83919161cdcc3f031a3d7ce00a3'],
+    );
+    const compatMigRes = await runMigrations(pool);
+    expect(compatMigRes.applied).toEqual([15]);
 
     // Insert a brand-new event after upgrade
     await pool.query(

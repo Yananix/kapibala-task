@@ -110,14 +110,14 @@ function computePreflight(
   firstError: { stepIndex: number; key: string } | null;
 } {
   const orderedSteps = [...steps].sort((a, b) => a.index - b.index);
-  const currentValues: Record<string, string> = {};
-  const currentSources: Record<string, string> = {};
+  const currentValues = new Map<string, string>();
+  const currentSources = new Map<string, string>();
 
   for (const [k, v] of Object.entries(vars)) {
     // B1: empty string "" in vars is treated as NOT provided
     if (v !== '') {
-      currentValues[k] = v;
-      currentSources[k] = 'default';
+      currentValues.set(k, v);
+      currentSources.set(k, 'default');
     }
   }
 
@@ -125,12 +125,16 @@ function computePreflight(
   const rows: PreflightStepResult[] = [];
 
   for (const step of orderedSteps) {
-    const overrides = stepVars[String(step.index)] ?? {};
-    for (const [k, v] of Object.entries(overrides)) {
-      // B1: empty string "" in stepVars means do not change for this step
-      if (v !== '') {
-        currentValues[k] = v;
-        currentSources[k] = `step:${step.index}`;
+    const overrides = Object.prototype.hasOwnProperty.call(stepVars, String(step.index))
+      ? stepVars[String(step.index)]
+      : undefined;
+    if (overrides) {
+      for (const [k, v] of Object.entries(overrides)) {
+        // B1: empty string "" in stepVars means do not change for this step
+        if (v !== '') {
+          currentValues.set(k, v);
+          currentSources.set(k, `step:${step.index}`);
+        }
       }
     }
 
@@ -140,9 +144,10 @@ function computePreflight(
     const missingKeys: string[] = [];
 
     for (const key of keys) {
-      if (currentValues[key] !== undefined && currentValues[key] !== '') {
-        resolvedVars[key] = currentValues[key];
-        varSources[key] = currentSources[key];
+      const val = currentValues.get(key);
+      if (val !== undefined && val !== '') {
+        resolvedVars[key] = val;
+        varSources[key] = currentSources.get(key) ?? 'default';
       } else {
         missingKeys.push(key);
         if (!firstError) {
@@ -152,7 +157,7 @@ function computePreflight(
     }
 
     const renderedText = step.text.replace(PLACEHOLDER_REGEX, (full, key: string) =>
-      resolvedVars[key] !== undefined ? resolvedVars[key] : full,
+      Object.prototype.hasOwnProperty.call(resolvedVars, key) ? resolvedVars[key] : full,
     );
 
     rows.push({

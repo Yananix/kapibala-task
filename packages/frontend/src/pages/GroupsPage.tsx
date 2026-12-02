@@ -17,6 +17,7 @@ export const GroupsPage: React.FC = () => {
   const [memberIds, setMemberIds] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
   const creatingRef = useRef(false);
+  const createIdempotencyKeyRef = useRef<string | null>(null);
   const [activeJob, setActiveJob] = useState<{ jobId: string; job: JobDto } | null>(null);
 
   const loadData = useCallback(async () => {
@@ -72,6 +73,7 @@ export const GroupsPage: React.FC = () => {
   const onlineAccounts = accounts.filter((a) => a.status === 'online');
 
   const toggleMember = (id: string) => {
+    createIdempotencyKeyRef.current = null;
     setMemberIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
@@ -81,11 +83,19 @@ export const GroupsPage: React.FC = () => {
     creatingRef.current = true;
     setCreating(true);
     setError(null);
+    if (!createIdempotencyKeyRef.current) {
+      createIdempotencyKeyRef.current =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `grp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+    const idempotencyKey = createIdempotencyKeyRef.current;
     try {
       const { jobId } = await apiRequest<{ jobId: string }>('/api/groups', {
         method: 'POST',
-        body: { creatorAccountId: creatorId, memberAccountIds: memberIds },
+        body: { creatorAccountId: creatorId, memberAccountIds: memberIds, idempotencyKey },
       });
+      createIdempotencyKeyRef.current = null;
       setActiveJob({ jobId, job: { status: 'running', errors: [] } });
       setShowCreate(false);
       setCreatorId('');
@@ -255,6 +265,7 @@ export const GroupsPage: React.FC = () => {
                 <select
                   value={creatorId}
                   onChange={(e) => {
+                    createIdempotencyKeyRef.current = null;
                     setCreatorId(e.target.value);
                     setMemberIds((prev) => prev.filter((x) => x !== e.target.value));
                   }}

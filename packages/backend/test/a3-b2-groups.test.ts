@@ -290,4 +290,97 @@ describe('A3 Group Creation & B2 Group Lifecycle', () => {
       await app.close();
     }
   });
+
+  it('enforces idempotencyKey on POST /api/groups so retries never create duplicate groups', async () => {
+    const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl });
+    const app = await buildApp({ config, pool });
+
+    try {
+      const adminToken = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/auth/login',
+          payload: { username: 'admin', password: 'admin' },
+        })
+      ).json().accessToken as string;
+
+      for (const id of ['acc-1', 'acc-2', 'acc-3']) {
+        await app.inject({
+          method: 'POST',
+          url: `/api/accounts/${id}/connect`,
+          headers: { authorization: `Bearer ${adminToken}` },
+        });
+      }
+
+      const idempotencyKey = 'idem-create-group-001';
+      const [c1, c2] = await Promise.all([
+        app.inject({
+          method: 'POST',
+          url: '/api/groups',
+          headers: { authorization: `Bearer ${adminToken}` },
+          payload: { creatorAccountId: 'acc-1', memberAccountIds: ['acc-2'], idempotencyKey },
+        }),
+        app.inject({
+          method: 'POST',
+          url: '/api/groups',
+          headers: { authorization: `Bearer ${adminToken}` },
+          payload: { creatorAccountId: 'acc-1', memberAccountIds: ['acc-2'], idempotencyKey },
+        }),
+      ]);
+
+      expect(c1.statusCode).toBe(202);
+      expect(c2.statusCode).toBe(202);
+      expect(c1.json().jobId).toBe(c2.json().jobId);
+
+      // Mismatched payload with same idempotencyKey -> 409 IDEMPOTENCY_CONFLICT
+      const conflictRes = await app.inject({
+        method: 'POST',
+        url: '/api/groups',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { creatorAccountId: 'acc-1', memberAccountIds: ['acc-3'], idempotencyKey },
+      });
+      expect(conflictRes.statusCode).toBe(409);
+      expect(conflictRes.json().error.code).toBe('IDEMPOTENCY_CONFLICT');
+
+      const job = await pollJob(app, adminToken, c1.json().jobId);
+      expect(job.status).toBe('finished');
+
+      const listRes = await app.inject({
+        method: 'GET',
+        url: '/api/groups',
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(listRes.json()).toHaveLength(1);
+      expect(gateway.getGroupCount()).toBe(1);
+
+      // Simulate crash AFTER gateway created the group but BEFORE local DB persisted groupId/state:
+      const crashJobId = 'job_crash_before_local_commit';
+      const gwCreated = await app.gatewayClient.createGroup('acc-1', crashJobId);
+      expect(gateway.getGroupCount()).toBe(2);
+
+      await pool.query(
+        `INSERT INTO jobs (id, type, status, payload, state, errors, lease_owner, lease_until)
+         VALUES ($1, 'create_group', 'running', $2::jsonb, '{}'::jsonb, '[]'::jsonb, NULL, NULL)`,
+        [crashJobId, JSON.stringify({ creatorAccountId: 'acc-1', memberAccountIds: ['acc-3'] })],
+      );
+
+      await app.groupService.resumeRunningJobs();
+      const recoveredJob = await pollJob(app, adminToken, crashJobId);
+      expect(recoveredJob.status).toBe('finished');
+      expect(recoveredJob.errors).toEqual([]);
+      // Must reuse the existing gateway group instead of creating a 3rd group on gateway!
+      expect(gateway.getGroupCount()).toBe(2);
+
+      const groupsAfterRecovery = (
+        await app.inject({
+          method: 'GET',
+          url: '/api/groups',
+          headers: { authorization: `Bearer ${adminToken}` },
+        })
+      ).json() as Array<{ gatewayGroupId: string }>;
+      expect(groupsAfterRecovery.some((g) => g.gatewayGroupId === gwCreated.groupId)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
 });

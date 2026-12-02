@@ -106,6 +106,7 @@ export interface MockGatewayController {
   disconnectAllSse(): void;
   getEvents(): StoredGatewayEvent[];
   getSentMessageCount(groupId: string): number;
+  getGroupCount(): number;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -135,6 +136,7 @@ export function createMockGateway(options?: { logger?: boolean }): MockGatewayCo
 
   const accounts = new Map<string, AccountRecord>();
   const groups = new Map<string, GroupRecord>();
+  const groupsByIdempotencyKey = new Map<string, { creatorAccountId: string; groupId: string }>();
   const mediaStore = new Map<string, MediaRecord>();
   const events: StoredGatewayEvent[] = [];
   const sseClients = new Set<ServerResponse>();
@@ -322,15 +324,39 @@ export function createMockGateway(options?: { logger?: boolean }): MockGatewayCo
 
   // Groups
   app.post('/groups', async (request, reply) => {
-    const { creatorAccountId } = z.object({ creatorAccountId: z.string().min(1) }).parse(request.body);
-    const check = checkAccountAvailable(creatorAccountId);
+    const body = z
+      .object({
+        creatorAccountId: z.string().min(1),
+        idempotencyKey: z.string().trim().min(1).max(128).optional(),
+      })
+      .parse(request.body);
+    const headerKey =
+      typeof request.headers['idempotency-key'] === 'string'
+        ? request.headers['idempotency-key'].trim() || undefined
+        : undefined;
+    const idempotencyKey = body.idempotencyKey ?? headerKey;
+
+    if (idempotencyKey) {
+      const existing = groupsByIdempotencyKey.get(idempotencyKey);
+      if (existing) {
+        if (existing.creatorAccountId === body.creatorAccountId) {
+          return reply.status(200).send({ groupId: existing.groupId });
+        }
+        return reply.status(409).send({
+          code: 'IDEMPOTENCY_CONFLICT',
+          message: 'idempotencyKey already used for a different creatorAccountId',
+        });
+      }
+    }
+
+    const check = checkAccountAvailable(body.creatorAccountId);
     if (!check.ok) {
       return reply.status(check.status).send({ code: check.code, message: check.message });
     }
     const groupId = `grp_${randomUUID()}`;
     const group: GroupRecord = {
       groupId,
-      creatorAccountId,
+      creatorAccountId: body.creatorAccountId,
       creatorPlatformUserId: check.account.platformUserId,
       members: new Set([check.account.platformUserId]),
       promotedAccountIds: new Set(),
@@ -339,6 +365,12 @@ export function createMockGateway(options?: { logger?: boolean }): MockGatewayCo
       messagesByClientId: new Map(),
     };
     groups.set(groupId, group);
+    if (idempotencyKey) {
+      groupsByIdempotencyKey.set(idempotencyKey, {
+        creatorAccountId: body.creatorAccountId,
+        groupId,
+      });
+    }
     return reply.status(200).send({ groupId });
   });
 
@@ -762,6 +794,7 @@ export function createMockGateway(options?: { logger?: boolean }): MockGatewayCo
       controller.disconnectAllSse();
       accounts.clear();
       groups.clear();
+      groupsByIdempotencyKey.clear();
       mediaStore.clear();
       events.length = 0;
       nextEventId = 1;
@@ -849,6 +882,9 @@ export function createMockGateway(options?: { logger?: boolean }): MockGatewayCo
         total += list.length;
       }
       return total;
+    },
+    getGroupCount() {
+      return groups.size;
     },
   };
 

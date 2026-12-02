@@ -236,6 +236,30 @@ describe('B1 Scheduled Sequences (S7, S8, Vars, Role Selection, Restart Anti-Ava
       expect(finished.steps[2].resolvedVars).toEqual({ location: '共享盘', room: '301' });
       expect(finished.steps[2].varSources).toEqual({ location: 'step:3', room: 'step:2' });
       expect(gateway.getSentMessageCount(gwGroupId)).toBe(3);
+
+      // Prototype property names like {toString} must NOT be treated as provided variables
+      const protoSeqRes = await app.inject({
+        method: 'POST',
+        url: '/api/sequences',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: {
+          name: 'Prototype Key 校验序列',
+          steps: [{ index: 1, accountRole: 'admin', text: '检查 {toString}', delaySeconds: 0 }],
+        },
+      });
+      expect(protoSeqRes.statusCode).toBe(201);
+      const protoRunRes = await app.inject({
+        method: 'POST',
+        url: '/api/groups/g-1/sequence-runs',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { sequenceId: protoSeqRes.json().id, vars: {}, stepVars: {} },
+      });
+      expect(protoRunRes.statusCode).toBe(422);
+      expect(protoRunRes.json().error).toMatchObject({
+        code: 'UNRESOLVED_PLACEHOLDER',
+        stepIndex: 1,
+        key: 'toString',
+      });
     } finally {
       await app.close();
     }

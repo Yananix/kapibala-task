@@ -117,9 +117,9 @@ test.describe.serial('C3 E2E: 登录 → 建群 → 打开群 → 查看 Agent R
       'postgres://postgres:postgres@localhost:5433/kapibala';
 
     const maintenanceUrl = deriveDbUrl(baseDbUrl, 'postgres');
-    const testDbUrl = deriveDbUrl(baseDbUrl, 'kapibala_test');
+    const testDbUrl = deriveDbUrl(baseDbUrl, 'kapibala_e2e_test');
 
-    // Ensure kapibala_test DB exists, run migrations, and reset tables cleanly
+    // Ensure kapibala_e2e_test DB exists (isolated from backend unit test DB kapibala_test)
     await runCommand(
       'node',
       [
@@ -127,8 +127,8 @@ test.describe.serial('C3 E2E: 登录 → 建群 → 打开群 → 查看 Agent R
         `import('pg').then(async ({ default: pg }) => {
           const admin = new pg.Pool({ connectionString: process.env.MAINTENANCE_URL });
           try {
-            const r = await admin.query('SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1) AS exists', ['kapibala_test']);
-            if (!r.rows[0]?.exists) await admin.query('CREATE DATABASE kapibala_test');
+            const r = await admin.query('SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1) AS exists', ['kapibala_e2e_test']);
+            if (!r.rows[0]?.exists) await admin.query('CREATE DATABASE kapibala_e2e_test');
           } finally {
             await admin.end();
           }

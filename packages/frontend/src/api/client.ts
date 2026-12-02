@@ -58,6 +58,55 @@ export function setOnAuthLost(cb: (() => void) | null): void {
   onAuthLost = cb;
 }
 
+async function fetchTextWithTimeout(
+  input: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<{ res: Response; text: string }> {
+  const controller = new AbortController();
+  let timer: number | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      controller.abort();
+      reject(
+        new ApiClientError(408, {
+          code: 'REQUEST_TIMEOUT',
+          message: '请求超时，请检查网络或后端服务后重试',
+          requestId: '',
+        }),
+      );
+    }, timeoutMs);
+  });
+
+  const work = (async () => {
+    const res = await fetch(input, { ...init, signal: controller.signal });
+    const text = await res.text();
+    return { res, text };
+  })();
+  // Prevent unhandled rejection if `work` rejects with AbortError after timeoutPromise wins
+  work.catch(() => {});
+
+  try {
+    return await Promise.race([work, timeoutPromise]);
+  } catch (err) {
+    if (err instanceof ApiClientError) {
+      throw err;
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiClientError(408, {
+        code: 'REQUEST_TIMEOUT',
+        message: '请求超时，请检查网络或后端服务后重试',
+        requestId: '',
+      });
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+    }
+  }
+}
+
 /**
  * Single-flight refresh across both concurrent in-tab requests AND sibling tabs (via Web Locks API +
  * BroadcastChannel) so two tabs restoring/refreshing simultaneously never double-rotate the cookie.
@@ -75,10 +124,14 @@ export async function refreshAccessToken(): Promise<string | null> {
       return accessToken;
     }
     try {
-      const res = await fetch('/api/auth/refresh', {
-        method: 'POST',
-        credentials: 'include',
-      });
+      const { res, text } = await fetchTextWithTimeout(
+        '/api/auth/refresh',
+        {
+          method: 'POST',
+          credentials: 'include',
+        },
+        10_000,
+      );
       if (!res.ok) {
         if (accessToken && accessToken !== tokenBeforeRefresh) {
           return accessToken;
@@ -87,7 +140,7 @@ export async function refreshAccessToken(): Promise<string | null> {
         broadcastToken(null);
         return null;
       }
-      const data = (await res.json()) as { accessToken?: string };
+      const data = (text ? JSON.parse(text) : {}) as { accessToken?: string };
       if (!data.accessToken) {
         accessToken = null;
         broadcastToken(null);
@@ -123,11 +176,12 @@ export async function apiRequest<T>(
     method?: string;
     body?: unknown;
     skipAuthRefresh?: boolean;
+    timeoutMs?: number;
   } = {},
 ): Promise<T> {
-  const { method = 'GET', body, skipAuthRefresh = false } = options;
+  const { method = 'GET', body, skipAuthRefresh = false, timeoutMs = 15_000 } = options;
 
-  const exec = async (token: string | null): Promise<Response> => {
+  const exec = async (token: string | null): Promise<{ res: Response; text: string }> => {
     const headers: Record<string, string> = {};
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -135,16 +189,20 @@ export async function apiRequest<T>(
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
-    return fetch(url, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      credentials: 'include',
-    });
+    return fetchTextWithTimeout(
+      url,
+      {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        credentials: 'include',
+      },
+      timeoutMs,
+    );
   };
 
   const usedToken = accessToken;
-  let res = await exec(usedToken);
+  let { res, text } = await exec(usedToken);
 
   if (
     res.status === 401 &&
@@ -156,13 +214,12 @@ export async function apiRequest<T>(
     const nextToken =
       accessToken && accessToken !== usedToken ? accessToken : await refreshAccessToken();
     if (nextToken) {
-      res = await exec(nextToken);
+      ({ res, text } = await exec(nextToken));
     } else {
       onAuthLost?.();
     }
   }
 
-  const text = await res.text();
   let parsed: unknown = null;
   if (text) {
     try {

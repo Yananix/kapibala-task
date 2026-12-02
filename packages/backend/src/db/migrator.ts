@@ -7,6 +7,12 @@ import { SchemaOutdatedError } from '../errors.js';
 
 const MIGRATION_LOCK_KEY = 789456123;
 
+// Historical checksums of migrations that were briefly published with equivalent DDL
+// producing the exact same final schema (e.g., 52b994c's idempotent 014 variant).
+const COMPATIBLE_LEGACY_CHECKSUMS: Readonly<Record<number, ReadonlySet<string>>> = {
+  14: new Set(['1dbd7194c190c131e66303612b698468f3fdb83919161cdcc3f031a3d7ce00a3']),
+};
+
 interface MigrationFile {
   version: number;
   filename: string;
@@ -80,6 +86,13 @@ export async function runMigrations(
       const prior = appliedMap.get(migration.version);
       if (prior) {
         if (prior.checksum !== migration.checksum) {
+          if (COMPATIBLE_LEGACY_CHECKSUMS[migration.version]?.has(prior.checksum)) {
+            await client.query('UPDATE schema_migrations SET checksum = $2 WHERE version = $1', [
+              migration.version,
+              migration.checksum,
+            ]);
+            continue;
+          }
           throw new Error(
             `Checksum mismatch for already-applied migration ${migration.version} (${migration.filename})`,
           );

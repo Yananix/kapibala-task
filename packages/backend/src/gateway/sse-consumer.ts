@@ -89,25 +89,52 @@ export class GatewaySseConsumer {
   }
 
   /**
-   * F2: Compute a safe reconnect `since` watermark based on the 1-second out-of-order window
-   * (using 2s lookback by timestamp, independent of event rate!) and any unresolved DLQ rows.
+   * F2: Compute a safe reconnect `since` watermark that NEVER skips over:
+   * - any gap in `processed_gateway_events` (e.g., an event lost during a transient DB outage while
+   *   a later event succeeded),
+   * - any unresolved `gateway_event_dlq` row,
+   * - any in-memory `failedBuffer` event, or
+   * - the 1-second out-of-order window (using a 2-second lookback by timestamp).
    */
   private async getSinceEventId(): Promise<number> {
     try {
       const res = await this.pool.query<{ safe_since: string }>(
-        `SELECT LEAST(
+        `WITH ordered AS (
+           SELECT
+             event_id,
+             LEAD(event_id) OVER (ORDER BY event_id ASC) AS next_id
+           FROM processed_gateway_events
+         ),
+         bounds AS (
+           SELECT MIN(event_id) AS min_id FROM processed_gateway_events
+         ),
+         first_gap AS (
+           SELECT MIN(event_id) AS gap_before
+           FROM ordered
+           WHERE next_id IS NOT NULL AND next_id > event_id + 1
+         )
+         SELECT LEAST(
            COALESCE(
              (SELECT MIN(event_id) - 1 FROM gateway_event_dlq WHERE resolved_at IS NULL),
              9223372036854775807
            ),
-           COALESCE(
-             (SELECT MAX(event_id) FROM processed_gateway_events WHERE processed_at < NOW() - INTERVAL '2 seconds'),
-             0
-           )
+           CASE
+             WHEN (SELECT min_id FROM bounds) IS NULL THEN 0
+             WHEN (SELECT min_id FROM bounds) > 1 THEN 0
+             WHEN (SELECT gap_before FROM first_gap) IS NOT NULL THEN (SELECT gap_before FROM first_gap)
+             ELSE COALESCE(
+               (SELECT MAX(event_id) FROM processed_gateway_events WHERE processed_at < NOW() - INTERVAL '2 seconds'),
+               0
+             )
+           END
          ) AS safe_since`,
       );
       const val = Number(res.rows[0]?.safe_since ?? 0);
-      return Number.isFinite(val) && val > 0 ? val : 0;
+      let safe = Number.isFinite(val) && val > 0 ? val : 0;
+      for (const item of this.failedBuffer) {
+        safe = Math.min(safe, Math.max(0, item.event.eventId - 1));
+      }
+      return safe;
     } catch {
       return 0;
     }

@@ -480,6 +480,23 @@ describe('A2 Gateway Messaging, SSE Consumer & A4 Cursor Pagination', () => {
       });
       await sleep(150);
       expect(gateway.getSentMessageCount(gwGroupId)).toBe(1);
+
+      // Even after acc-1 disconnects, replaying the same clientMsgId must still succeed idempotently (202)
+      await app.inject({
+        method: 'POST',
+        url: '/api/accounts/acc-1/transition',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { to: 'disconnected', expectedFrom: 'online' },
+      });
+      const replayAfterDisconnect = await app.inject({
+        method: 'POST',
+        url: '/api/groups/g-1/send',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { accountId: 'acc-1', text: '幂等消息', clientMsgId },
+      });
+      expect(replayAfterDisconnect.statusCode).toBe(202);
+      expect(replayAfterDisconnect.json().clientMsgId).toBe(clientMsgId);
+      expect(gateway.getSentMessageCount(gwGroupId)).toBe(1);
     } finally {
       await app.close();
     }

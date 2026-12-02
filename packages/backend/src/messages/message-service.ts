@@ -181,6 +181,33 @@ export class MessageService {
     const { groupId, accountId, text } = params;
     const clientMsgId = params.clientMsgId ?? randomUUID();
 
+    // Recognize idempotent replay BEFORE checking current account/group status so retries succeed
+    // even if the account disconnected or group state changed after the original enqueue succeeded.
+    if (params.clientMsgId) {
+      const existingRes = await client.query<{
+        group_id: string;
+        sender_account_id: string | null;
+        text: string;
+      }>(
+        'SELECT group_id, sender_account_id, text FROM messages WHERE client_msg_id = $1',
+        [clientMsgId],
+      );
+      const existing = existingRes.rows[0];
+      if (existing) {
+        if (
+          existing.group_id === groupId &&
+          existing.sender_account_id === accountId &&
+          existing.text === text
+        ) {
+          return { clientMsgId, ev: null };
+        }
+        throw Errors.conflict(
+          'IDEMPOTENCY_CONFLICT',
+          `clientMsgId ${clientMsgId} was already used with a different payload`,
+        );
+      }
+    }
+
     // Consistent lock order: accounts -> groups (matches AccountService & GroupService)
     const accRes = await client.query<{
       id: string;

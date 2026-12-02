@@ -96,8 +96,11 @@ export class GatewayClient {
     await this.requestJson('POST', `/accounts/${encodeURIComponent(accountId)}/disconnect`);
   }
 
-  async createGroup(creatorAccountId: string): Promise<{ groupId: string }> {
-    return this.requestJson<{ groupId: string }>('POST', '/groups', { creatorAccountId });
+  async createGroup(creatorAccountId: string, idempotencyKey?: string): Promise<{ groupId: string }> {
+    return this.requestJson<{ groupId: string }>('POST', '/groups', {
+      creatorAccountId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    });
   }
 
   async createInvite(gatewayGroupId: string): Promise<{ inviteLink: string; readyAfterMs: number }> {

@@ -5,6 +5,7 @@ import type { GroupService } from '../groups/group-service.js';
 const CreateGroupBodySchema = z.object({
   creatorAccountId: z.string().min(1),
   memberAccountIds: z.array(z.string().min(1)),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
 });
 
 const PatchGroupBodySchema = z.object({
@@ -25,7 +26,15 @@ export function registerGroupRoutes(options: {
     { preHandler: [requireAuth, requireAdmin] },
     async (request, reply) => {
       const body = CreateGroupBodySchema.parse(request.body);
-      const result = await groupService.startCreateGroupJob(body);
+      const headerKey =
+        typeof request.headers['idempotency-key'] === 'string'
+          ? request.headers['idempotency-key'].trim() || undefined
+          : undefined;
+      const result = await groupService.startCreateGroupJob({
+        creatorAccountId: body.creatorAccountId,
+        memberAccountIds: body.memberAccountIds,
+        idempotencyKey: body.idempotencyKey ?? headerKey,
+      });
       return reply.status(202).send(result);
     },
   );

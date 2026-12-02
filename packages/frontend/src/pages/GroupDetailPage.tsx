@@ -27,30 +27,55 @@ const DELIVERY_RANK: Record<DeliveryStatus, number> = {
   cancelled: 3,
 };
 
-function mergeMessages(existing: MessageDto[], incoming: MessageDto[]): MessageDto[] {
+function combineMessagePair(base: MessageDto, incoming: MessageDto): MessageDto {
+  const baseRank = base.deliveryStatus ? DELIVERY_RANK[base.deliveryStatus] : 0;
+  const nextRank = incoming.deliveryStatus ? DELIVERY_RANK[incoming.deliveryStatus] : 0;
+  const keepBase = baseRank > nextRank;
+  const preferBaseSentAt =
+    keepBase || (baseRank === nextRank && Boolean(base.msgId) && !incoming.msgId);
+
+  return {
+    ...base,
+    ...incoming,
+    msgId: incoming.msgId ?? base.msgId,
+    clientMsgId: incoming.clientMsgId ?? base.clientMsgId,
+    senderPlatformUserId: keepBase
+      ? base.senderPlatformUserId || incoming.senderPlatformUserId
+      : incoming.senderPlatformUserId || base.senderPlatformUserId,
+    isOwn: base.isOwn || incoming.isOwn,
+    text: keepBase ? base.text || incoming.text : incoming.text || base.text,
+    sentAt: preferBaseSentAt ? base.sentAt : incoming.sentAt,
+    deliveryStatus: keepBase ? base.deliveryStatus : incoming.deliveryStatus,
+    failCode: keepBase ? base.failCode : incoming.failCode,
+  };
+}
+
+export function mergeMessages(existing: MessageDto[], incoming: MessageDto[]): MessageDto[] {
   const byClient = new Map<string, MessageDto>();
   const byMsg = new Map<string, MessageDto>();
   const ordered: MessageDto[] = [];
 
-  // F7: Iterate existing first, then incoming, and apply monotonic deliveryStatus progression
-  // so stale queued/accepted snapshots never overwrite newer sent/failed/cancelled states.
+  // F7: Iterate existing first, then incoming, and apply monotonic deliveryStatus progression.
+  // Also coalesce out-of-order own messages when one row had only msgId and another had only clientMsgId.
   for (const m of [...existing, ...incoming]) {
     const existingByMsg = m.msgId ? byMsg.get(m.msgId) : undefined;
     const existingByClient = m.clientMsgId ? byClient.get(m.clientMsgId) : undefined;
+
+    if (existingByMsg && existingByClient && existingByMsg !== existingByClient) {
+      const combined = combineMessagePair(combineMessagePair(existingByMsg, existingByClient), m);
+      Object.assign(existingByMsg, combined);
+      const dupIdx = ordered.indexOf(existingByClient);
+      if (dupIdx !== -1) {
+        ordered.splice(dupIdx, 1);
+      }
+      if (existingByMsg.msgId) byMsg.set(existingByMsg.msgId, existingByMsg);
+      if (existingByMsg.clientMsgId) byClient.set(existingByMsg.clientMsgId, existingByMsg);
+      continue;
+    }
+
     const prev = existingByMsg ?? existingByClient;
     if (prev) {
-      const prevRank = prev.deliveryStatus ? DELIVERY_RANK[prev.deliveryStatus] : 0;
-      const nextRank = m.deliveryStatus ? DELIVERY_RANK[m.deliveryStatus] : 0;
-      const keepPrevStatus = prevRank > nextRank;
-      const merged: MessageDto = {
-        ...prev,
-        ...m,
-        msgId: m.msgId ?? prev.msgId,
-        clientMsgId: m.clientMsgId ?? prev.clientMsgId,
-        deliveryStatus: keepPrevStatus ? prev.deliveryStatus : m.deliveryStatus,
-        failCode: keepPrevStatus ? prev.failCode : m.failCode,
-      };
-      Object.assign(prev, merged);
+      Object.assign(prev, combineMessagePair(prev, m));
       if (prev.msgId) byMsg.set(prev.msgId, prev);
       if (prev.clientMsgId) byClient.set(prev.clientMsgId, prev);
     } else {

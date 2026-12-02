@@ -56,25 +56,29 @@ export function resolveSequenceSteps(
   stepVars: Record<string, Record<string, string>>,
 ): ResolvedStep[] {
   const ordered = [...steps].sort((a, b) => a.index - b.index);
-  const currentValues: Record<string, string> = {};
-  const currentSources: Record<string, string> = {};
+  const currentValues = new Map<string, string>();
+  const currentSources = new Map<string, string>();
 
   // B1: empty string "" in vars is treated as NOT provided
   for (const [key, val] of Object.entries(vars)) {
     if (typeof val === 'string' && val !== '') {
-      currentValues[key] = val;
-      currentSources[key] = 'default';
+      currentValues.set(key, val);
+      currentSources.set(key, 'default');
     }
   }
 
   const resolved: ResolvedStep[] = [];
   for (const step of ordered) {
-    const overrides = stepVars[String(step.index)] ?? {};
+    const overrides = Object.prototype.hasOwnProperty.call(stepVars, String(step.index))
+      ? stepVars[String(step.index)]
+      : undefined;
     // B1: empty string "" in stepVars means do not change for this step
-    for (const [key, val] of Object.entries(overrides)) {
-      if (typeof val === 'string' && val !== '') {
-        currentValues[key] = val;
-        currentSources[key] = `step:${step.index}`;
+    if (overrides && typeof overrides === 'object') {
+      for (const [key, val] of Object.entries(overrides)) {
+        if (typeof val === 'string' && val !== '') {
+          currentValues.set(key, val);
+          currentSources.set(key, `step:${step.index}`);
+        }
       }
     }
 
@@ -87,7 +91,7 @@ export function resolveSequenceSteps(
     const stepVarSources: Record<string, string> = {};
 
     for (const key of keys) {
-      const value = currentValues[key];
+      const value = currentValues.get(key);
       if (value === undefined || value === '') {
         throw Errors.unprocessable(
           'UNRESOLVED_PLACEHOLDER',
@@ -96,11 +100,11 @@ export function resolveSequenceSteps(
         );
       }
       stepResolvedVars[key] = value;
-      stepVarSources[key] = currentSources[key];
+      stepVarSources[key] = currentSources.get(key) ?? 'default';
     }
 
     const renderedText = step.text.replace(PLACEHOLDER_REGEX, (_full, key: string) => {
-      return stepResolvedVars[key] ?? '';
+      return Object.prototype.hasOwnProperty.call(stepResolvedVars, key) ? stepResolvedVars[key] : '';
     });
 
     resolved.push({

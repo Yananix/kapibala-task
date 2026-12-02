@@ -306,8 +306,9 @@ export class GroupService {
   async startCreateGroupJob(params: {
     creatorAccountId: string;
     memberAccountIds: string[];
+    idempotencyKey?: string;
   }): Promise<{ jobId: string }> {
-    const { creatorAccountId, memberAccountIds } = params;
+    const { creatorAccountId, memberAccountIds, idempotencyKey } = params;
 
     if (memberAccountIds.length === 0) {
       throw Errors.validation('memberAccountIds must contain at least 1 account');
@@ -318,6 +319,36 @@ export class GroupService {
     const uniqueMembers = Array.from(new Set(memberAccountIds));
     if (uniqueMembers.length !== memberAccountIds.length) {
       throw Errors.validation('memberAccountIds must not contain duplicates');
+    }
+
+    const matchesExistingPayload = (payload: {
+      creatorAccountId?: string;
+      memberAccountIds?: string[];
+    }): boolean =>
+      payload.creatorAccountId === creatorAccountId &&
+      Array.isArray(payload.memberAccountIds) &&
+      payload.memberAccountIds.length === uniqueMembers.length &&
+      payload.memberAccountIds.every((m, idx) => m === uniqueMembers[idx]);
+
+    // Check idempotency key BEFORE validating account status so retries remain idempotent even if accounts change state
+    if (idempotencyKey) {
+      const existingRes = await this.pool.query<{
+        id: string;
+        payload: { creatorAccountId?: string; memberAccountIds?: string[] };
+      }>(
+        "SELECT id, payload FROM jobs WHERE type = 'create_group' AND idempotency_key = $1",
+        [idempotencyKey],
+      );
+      const existing = existingRes.rows[0];
+      if (existing) {
+        if (matchesExistingPayload(existing.payload ?? {})) {
+          return { jobId: existing.id };
+        }
+        throw Errors.conflict(
+          'IDEMPOTENCY_CONFLICT',
+          `idempotencyKey ${idempotencyKey} was already used with a different create_group payload`,
+        );
+      }
     }
 
     const allIds = [creatorAccountId, ...uniqueMembers];
@@ -340,11 +371,36 @@ export class GroupService {
     }
 
     const jobId = `job_${randomUUID()}`;
-    await this.pool.query(
-      `INSERT INTO jobs (id, type, status, payload, state, errors, lease_owner, lease_until)
-       VALUES ($1, 'create_group', 'running', $2::jsonb, '{}'::jsonb, '[]'::jsonb, $3, NOW() + INTERVAL '5 seconds')`,
-      [jobId, JSON.stringify({ creatorAccountId, memberAccountIds: uniqueMembers }), this.instanceId],
+    const ins = await this.pool.query<{ id: string }>(
+      `INSERT INTO jobs (id, type, status, payload, state, errors, lease_owner, lease_until, idempotency_key)
+       VALUES ($1, 'create_group', 'running', $2::jsonb, '{}'::jsonb, '[]'::jsonb, $3, NOW() + INTERVAL '5 seconds', $4)
+       ON CONFLICT (type, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+       RETURNING id`,
+      [
+        jobId,
+        JSON.stringify({ creatorAccountId, memberAccountIds: uniqueMembers }),
+        this.instanceId,
+        idempotencyKey ?? null,
+      ],
     );
+
+    if (ins.rowCount === 0 && idempotencyKey) {
+      const existingRes = await this.pool.query<{
+        id: string;
+        payload: { creatorAccountId?: string; memberAccountIds?: string[] };
+      }>(
+        "SELECT id, payload FROM jobs WHERE type = 'create_group' AND idempotency_key = $1",
+        [idempotencyKey],
+      );
+      const existing = existingRes.rows[0];
+      if (existing && matchesExistingPayload(existing.payload ?? {})) {
+        return { jobId: existing.id };
+      }
+      throw Errors.conflict(
+        'IDEMPOTENCY_CONFLICT',
+        `idempotencyKey ${idempotencyKey} was already used with a different create_group payload`,
+      );
+    }
 
     const task = this.executeCreateGroupJob(jobId, creatorAccountId, uniqueMembers, accMap, {});
     this.trackJob(jobId, task);
@@ -442,29 +498,66 @@ export class GroupService {
     };
 
     try {
-      // Step 1: Create group on gateway (skip if resumed after create already persisted)
+      // Step 1: Create group on gateway (pass jobId as idempotencyKey so crash recovery before
+      // local commit reuses the same gateway group instead of creating a duplicate), then commit
+      // groups + group_members + jobs.state atomically in a single DB transaction.
       if (!state.groupId || !state.gatewayGroupId) {
         try {
-          const created = await this.gateway.createGroup(creatorAccountId);
-          state.gatewayGroupId = created.groupId;
-          state.groupId = `grp_${randomUUID()}`;
+          const created = await this.gateway.createGroup(creatorAccountId, jobId);
+          const gatewayGroupId = created.groupId;
           const creatorPlatformId = accMap.get(creatorAccountId)?.platform_user_id;
           if (!creatorPlatformId) {
             throw new Error('Creator platform_user_id missing');
           }
 
-          await this.pool.query(
-            `INSERT INTO groups (id, gateway_group_id, status, creator_account_id, agent_enabled, auto_kick_enabled)
-             VALUES ($1, $2, 'active', $3, FALSE, FALSE)`,
-            [state.groupId, state.gatewayGroupId, creatorAccountId],
-          );
-          await this.pool.query(
-            `INSERT INTO group_members (group_id, platform_user_id, account_id, role)
-             VALUES ($1, $2, $3, 'creator')
-             ON CONFLICT (group_id, platform_user_id) DO NOTHING`,
-            [state.groupId, creatorPlatformId, creatorAccountId],
-          );
-          await this.saveJobState(jobId, state, state.groupId);
+          const persistedGroupId = await withTransaction(this.pool, async (client) => {
+            const candidateGroupId = `grp_${randomUUID()}`;
+            const ins = await client.query<{ id: string }>(
+              `INSERT INTO groups (id, gateway_group_id, status, creator_account_id, agent_enabled, auto_kick_enabled)
+               VALUES ($1, $2, 'active', $3, FALSE, FALSE)
+               ON CONFLICT (gateway_group_id) DO NOTHING
+               RETURNING id`,
+              [candidateGroupId, gatewayGroupId, creatorAccountId],
+            );
+
+            let resolvedGroupId = ins.rows[0]?.id;
+            if (!resolvedGroupId) {
+              const existing = await client.query<{ id: string }>(
+                'SELECT id FROM groups WHERE gateway_group_id = $1',
+                [gatewayGroupId],
+              );
+              resolvedGroupId = existing.rows[0]?.id;
+            }
+            if (!resolvedGroupId) {
+              throw new Error(`Failed to persist group for gatewayGroupId ${gatewayGroupId}`);
+            }
+
+            await client.query(
+              `INSERT INTO group_members (group_id, platform_user_id, account_id, role)
+               VALUES ($1, $2, $3, 'creator')
+               ON CONFLICT (group_id, platform_user_id) DO NOTHING`,
+              [resolvedGroupId, creatorPlatformId, creatorAccountId],
+            );
+
+            const nextState: CreateGroupJobState = {
+              ...state,
+              groupId: resolvedGroupId,
+              gatewayGroupId,
+            };
+            await client.query(
+              `UPDATE jobs
+               SET state = $2::jsonb,
+                   group_id = COALESCE($3, group_id),
+                   lease_until = NOW() + INTERVAL '5 seconds',
+                   updated_at = NOW()
+               WHERE id = $1`,
+              [jobId, JSON.stringify(nextState), resolvedGroupId],
+            );
+            return resolvedGroupId;
+          });
+
+          state.gatewayGroupId = gatewayGroupId;
+          state.groupId = persistedGroupId;
         } catch (err) {
           const code = err instanceof GatewayError ? err.code : 'CREATE_FAILED';
           errors.push({ step: 'create', code });
