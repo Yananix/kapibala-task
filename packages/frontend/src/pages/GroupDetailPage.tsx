@@ -70,6 +70,9 @@ export const GroupDetailPage: React.FC = () => {
   const groupId = id ?? '';
   const { isAdmin, wsStatus, subscribeWs } = useAuth();
   const hadDisconnectRef = useRef(false);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const prevNewestKeyRef = useRef<string | null>(null);
+  const stickToBottomRef = useRef(true);
 
   const [group, setGroup] = useState<GroupDto | null>(null);
   const [messages, setMessages] = useState<MessageDto[]>([]);
@@ -135,6 +138,8 @@ export const GroupDetailPage: React.FC = () => {
     setMessages([]);
     setNextCursor(null);
     hadDisconnectRef.current = false;
+    prevNewestKeyRef.current = null;
+    stickToBottomRef.current = true;
     Promise.all([loadGroup(), loadLatestMessages(), loadAgentRuns()])
       .then(() => {
         if (active) setError(null);
@@ -167,6 +172,19 @@ export const GroupDetailPage: React.FC = () => {
       void loadLatestMessages();
     }
   }, [wsStatus, loading, loadGroup, loadAgentRuns, loadLatestMessages]);
+
+  // Auto-scroll timeline to bottom on initial load or when a newer message arrives
+  useEffect(() => {
+    const el = timelineRef.current;
+    if (!el || messages.length === 0) return;
+    const newestKey = messageKey(messages[0]);
+    const isInitial = prevNewestKeyRef.current === null;
+    const hasNewerMessage = newestKey !== prevNewestKeyRef.current;
+    prevNewestKeyRef.current = newestKey;
+    if (isInitial || (hasNewerMessage && stickToBottomRef.current)) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages]);
 
   // Real-time WS updates (including full MessageDto replay via sinceSeq on reconnect)
   useEffect(() => {
@@ -436,11 +454,18 @@ export const GroupDetailPage: React.FC = () => {
             )}
           </div>
 
-          <div className="p-4 space-y-3 max-h-[520px] overflow-y-auto flex-1">
+          <div
+            ref={timelineRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+            }}
+            className="p-4 space-y-3 max-h-[520px] overflow-y-auto flex-1"
+          >
             {messages.length === 0 ? (
               <div className="text-center text-sm text-slate-400 py-12">暂无消息</div>
             ) : (
-              messages.map((m) => (
+              [...messages].reverse().map((m) => (
                 <div
                   key={messageKey(m)}
                   className={`p-3 rounded-lg border text-sm ${

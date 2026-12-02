@@ -135,10 +135,42 @@ describe('B1 Scheduled Sequences (S7, S8, Vars, Role Selection, Restart Anti-Ava
             { index: 2, accountRole: 'member', text: '继续 {event}，地点 {room}', delaySeconds: 0 },
             { index: 3, accountRole: 'admin', text: '资料在 {location}，地点仍是 {room}', delaySeconds: 0 },
           ],
+          vars: { event: '周会', time: '10:00' },
+          stepVars: { '2': { room: '301' }, '3': { location: '共享盘' } },
         },
       });
       expect(seqRes.statusCode).toBe(201);
       const { id: sequenceId } = seqRes.json() as { id: string };
+
+      const listRes = await app.inject({
+        method: 'GET',
+        url: '/api/sequences',
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(listRes.statusCode).toBe(200);
+      expect(listRes.json()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: sequenceId,
+            name: 'S7-S8 序列',
+            vars: { event: '周会', time: '10:00' },
+            stepVars: { '2': { room: '301' }, '3': { location: '共享盘' } },
+          }),
+        ]),
+      );
+
+      // Duplicate sequence name (even with surrounding whitespace) must be rejected with 409
+      const dupSeqRes = await app.inject({
+        method: 'POST',
+        url: '/api/sequences',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: {
+          name: '  S7-S8 序列  ',
+          steps: [{ index: 1, accountRole: 'admin', text: '重复名称测试', delaySeconds: 0 }],
+        },
+      });
+      expect(dupSeqRes.statusCode).toBe(409);
+      expect(dupSeqRes.json().error.code).toBe('SEQUENCE_NAME_EXISTS');
 
       // S8: step 3 missing {location} (empty string in vars counts as NOT provided!) -> 422, 0 messages, no running record
       const badStart = await app.inject({

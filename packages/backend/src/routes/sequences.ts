@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { SequenceService } from '../sequences/sequence-service.js';
 
 const CreateSequenceBodySchema = z.object({
-  name: z.string().min(1),
+  name: z.string().trim().min(1),
   steps: z
     .array(
       z.object({
@@ -14,6 +14,8 @@ const CreateSequenceBodySchema = z.object({
       }),
     )
     .min(1),
+  vars: z.record(z.string()).optional(),
+  stepVars: z.record(z.record(z.string())).optional(),
 });
 
 const StartSequenceRunBodySchema = z.object({
@@ -35,7 +37,12 @@ export function registerSequenceRoutes(options: {
     { preHandler: [requireAuth, requireAdmin] },
     async (request, reply) => {
       const body = CreateSequenceBodySchema.parse(request.body);
-      const created = await sequenceService.createSequence(body);
+      const created = await sequenceService.createSequence({
+        name: body.name,
+        steps: body.steps,
+        vars: body.vars ?? {},
+        stepVars: body.stepVars ?? {},
+      });
       return reply.status(201).send(created);
     },
   );

@@ -17,6 +17,8 @@ export interface SequenceDto {
   id: string;
   name: string;
   steps: SequenceStepDef[];
+  vars: Record<string, string>;
+  stepVars: Record<string, Record<string, string>>;
 }
 
 export interface SequenceRunStepDto {
@@ -132,7 +134,17 @@ export class SequenceService {
     this.eventBus = options.eventBus;
   }
 
-  async createSequence(params: { name: string; steps: SequenceStepDef[] }): Promise<{ id: string }> {
+  async createSequence(params: {
+    name: string;
+    steps: SequenceStepDef[];
+    vars?: Record<string, string>;
+    stepVars?: Record<string, Record<string, string>>;
+  }): Promise<{ id: string }> {
+    const name = params.name.trim();
+    if (!name) {
+      throw Errors.validation('Sequence name must not be empty');
+    }
+
     const ordered = [...params.steps].sort((a, b) => a.index - b.index);
     const seen = new Set<number>();
     for (const s of ordered) {
@@ -142,19 +154,42 @@ export class SequenceService {
       seen.add(s.index);
     }
 
+    const vars = params.vars ?? {};
+    const stepVars = params.stepVars ?? {};
+
     const id = `seq_${randomUUID()}`;
-    await this.pool.query(
-      'INSERT INTO sequences (id, name, steps) VALUES ($1, $2, $3::jsonb)',
-      [id, params.name, JSON.stringify(ordered)],
-    );
+    try {
+      await this.pool.query(
+        'INSERT INTO sequences (id, name, steps, vars, step_vars) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb)',
+        [id, name, JSON.stringify(ordered), JSON.stringify(vars), JSON.stringify(stepVars)],
+      );
+    } catch (err) {
+      const pgCode = (err as { code?: string })?.code;
+      if (pgCode === '23505') {
+        throw Errors.conflict('SEQUENCE_NAME_EXISTS', `Sequence "${name}" already exists`);
+      }
+      throw err;
+    }
     return { id };
   }
 
   async listSequences(): Promise<SequenceDto[]> {
-    const res = await this.pool.query<{ id: string; name: string; steps: SequenceStepDef[] }>(
-      'SELECT id, name, steps FROM sequences ORDER BY created_at DESC',
+    const res = await this.pool.query<{
+      id: string;
+      name: string;
+      steps: SequenceStepDef[];
+      vars: Record<string, string>;
+      step_vars: Record<string, Record<string, string>>;
+    }>(
+      'SELECT id, name, steps, vars, step_vars FROM sequences ORDER BY created_at DESC',
     );
-    return res.rows.map((r) => ({ id: r.id, name: r.name, steps: r.steps }));
+    return res.rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      steps: r.steps,
+      vars: r.vars ?? {},
+      stepVars: r.step_vars ?? {},
+    }));
   }
 
   async startSequenceRun(params: {

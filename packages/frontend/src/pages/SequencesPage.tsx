@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { ApiClientError, apiRequest } from '../api/client';
 import type { GroupDto, SequenceDto, SequenceRunDto, SequenceStepDef } from '../api/types';
@@ -21,6 +21,15 @@ const DEFAULT_SEQUENCE_JSON = JSON.stringify(
         delaySeconds: 2,
       },
     ],
+    vars: {
+      event: '季度复盘会',
+      time: '14:00',
+    },
+    stepVars: {
+      '2': {
+        location: '共享盘/第二季度',
+      },
+    },
   },
   null,
   2,
@@ -44,6 +53,45 @@ function extractPlaceholders(text: string): string[] {
     if (match[1]) keys.add(match[1]);
   }
   return Array.from(keys);
+}
+
+function buildDefaultVarTemplates(seq: SequenceDto): { varsJson: string; stepVarsJson: string } {
+  const orderedSteps = [...seq.steps].sort((a, b) => a.index - b.index);
+  const varsObj: Record<string, string> = { ...(seq.vars ?? {}) };
+  const stepVarsObj: Record<string, Record<string, string>> = {};
+  const coveredInStepVars = new Set<string>();
+
+  for (const [stepIdx, overrides] of Object.entries(seq.stepVars ?? {})) {
+    stepVarsObj[stepIdx] = { ...overrides };
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v !== '') {
+        coveredInStepVars.add(k);
+      }
+    }
+  }
+
+  const hasSavedStepVars = Object.keys(stepVarsObj).length > 0;
+
+  for (const step of orderedSteps) {
+    const keys = extractPlaceholders(step.text);
+    for (const key of keys) {
+      if (!(key in varsObj) && !coveredInStepVars.has(key)) {
+        varsObj[key] = '';
+      }
+    }
+    if (!hasSavedStepVars && keys.length > 0) {
+      const stepTemplate: Record<string, string> = {};
+      for (const key of keys) {
+        stepTemplate[key] = '';
+      }
+      stepVarsObj[String(step.index)] = stepTemplate;
+    }
+  }
+
+  return {
+    varsJson: JSON.stringify(varsObj, null, 2),
+    stepVarsJson: JSON.stringify(stepVarsObj, null, 2),
+  };
 }
 
 /**
@@ -128,14 +176,12 @@ export const SequencesPage: React.FC = () => {
   // Create sequence JSON
   const [newSeqJson, setNewSeqJson] = useState(DEFAULT_SEQUENCE_JSON);
   const [showCreateSeq, setShowCreateSeq] = useState(false);
+  const [creatingSeq, setCreatingSeq] = useState(false);
 
-  // Vars & StepVars JSON inputs
-  const [varsJson, setVarsJson] = useState(
-    JSON.stringify({ event: '季度复盘会', time: '14:00' }, null, 2),
-  );
-  const [stepVarsJson, setStepVarsJson] = useState(
-    JSON.stringify({ '2': { location: '共享盘/第二季度' } }, null, 2),
-  );
+  // Vars & StepVars JSON inputs (synced per selected sequence)
+  const [varsJson, setVarsJson] = useState('{}');
+  const [stepVarsJson, setStepVarsJson] = useState('{}');
+  const varDraftsRef = useRef<Record<string, { varsJson: string; stepVarsJson: string }>>({});
 
   // Preflight modal
   const [showPreflight, setShowPreflight] = useState(false);
@@ -160,16 +206,14 @@ export const SequencesPage: React.FC = () => {
       ]);
       setGroups(gList);
       setSequences(sList);
-      if (!selectedGroupId && gList.length > 0) {
-        setSelectedGroupId(gList[0].id);
-      }
-      if (!selectedSeqId && sList.length > 0) {
-        setSelectedSeqId(sList[0].id);
-      }
+      setSelectedGroupId((prev) => prev || gList[0]?.id || '');
+      setSelectedSeqId((prev) =>
+        prev && sList.some((s) => s.id === prev) ? prev : (sList[0]?.id ?? ''),
+      );
     } catch {
       // Handled per request
     }
-  }, [selectedGroupId, selectedSeqId]);
+  }, []);
 
   useEffect(() => {
     void loadBase();
@@ -211,6 +255,47 @@ export const SequencesPage: React.FC = () => {
     [sequences, selectedSeqId],
   );
 
+  // Sync vars / stepVars templates whenever the selected sequence changes
+  useEffect(() => {
+    setParseError(null);
+    setServerError(null);
+    if (!selectedSequence) {
+      setVarsJson('{}');
+      setStepVarsJson('{}');
+      return;
+    }
+    const existing = varDraftsRef.current[selectedSequence.id];
+    if (existing) {
+      setVarsJson(existing.varsJson);
+      setStepVarsJson(existing.stepVarsJson);
+      return;
+    }
+    const defaults = buildDefaultVarTemplates(selectedSequence);
+    varDraftsRef.current[selectedSequence.id] = defaults;
+    setVarsJson(defaults.varsJson);
+    setStepVarsJson(defaults.stepVarsJson);
+  }, [selectedSequence]);
+
+  const handleVarsChange = (value: string) => {
+    setVarsJson(value);
+    if (selectedSeqId) {
+      varDraftsRef.current[selectedSeqId] = {
+        varsJson: value,
+        stepVarsJson,
+      };
+    }
+  };
+
+  const handleStepVarsChange = (value: string) => {
+    setStepVarsJson(value);
+    if (selectedSeqId) {
+      varDraftsRef.current[selectedSeqId] = {
+        varsJson,
+        stepVarsJson: value,
+      };
+    }
+  };
+
   const parsedVars = useMemo(() => {
     try {
       const v = JSON.parse(varsJson || '{}') as Record<string, string>;
@@ -231,24 +316,37 @@ export const SequencesPage: React.FC = () => {
 
   const handleCreateSequence = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creatingSeq) return;
     setParseError(null);
+    setCreatingSeq(true);
     try {
-      const body = JSON.parse(newSeqJson);
+      const body = JSON.parse(newSeqJson) as { name?: unknown; steps?: unknown };
+      const trimmedName = typeof body?.name === 'string' ? body.name.trim() : '';
+      if (trimmedName && sequences.some((s) => s.name.trim() === trimmedName)) {
+        setParseError(`已存在同名序列「${trimmedName}」，请修改名称后再保存`);
+        return;
+      }
       const created = await apiRequest<{ id: string }>('/api/sequences', {
         method: 'POST',
-        body,
+        body: { ...body, name: trimmedName },
       });
       setShowCreateSeq(false);
       await loadBase();
       setSelectedSeqId(created.id);
     } catch (err) {
-      setParseError(
-        err instanceof ApiClientError
-          ? `${err.code}: ${err.message}`
-          : err instanceof Error
-            ? err.message
-            : '创建序列失败',
-      );
+      if (err instanceof ApiClientError && err.code === 'SEQUENCE_NAME_EXISTS') {
+        setParseError('已存在同名序列，请修改名称后再保存');
+      } else {
+        setParseError(
+          err instanceof ApiClientError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : '创建序列失败',
+        );
+      }
+    } finally {
+      setCreatingSeq(false);
     }
   };
 
@@ -322,7 +420,9 @@ export const SequencesPage: React.FC = () => {
           onSubmit={handleCreateSequence}
           className="bg-white rounded-xl border border-slate-200 p-4 space-y-3"
         >
-          <div className="text-sm font-semibold text-slate-900">新建定时序列 (JSON)</div>
+          <div className="text-sm font-semibold text-slate-900">
+            新建定时序列 (JSON，支持 vars / stepVars)
+          </div>
           <textarea
             value={newSeqJson}
             onChange={(e) => setNewSeqJson(e.target.value)}
@@ -332,9 +432,10 @@ export const SequencesPage: React.FC = () => {
           <div className="flex justify-end gap-2">
             <button
               type="submit"
-              className="px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 cursor-pointer"
+              disabled={creatingSeq}
+              className="px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
             >
-              保存序列
+              {creatingSeq ? '保存中...' : '保存序列'}
             </button>
           </div>
         </form>
@@ -403,7 +504,7 @@ export const SequencesPage: React.FC = () => {
             </label>
             <textarea
               value={varsJson}
-              onChange={(e) => setVarsJson(e.target.value)}
+              onChange={(e) => handleVarsChange(e.target.value)}
               rows={4}
               className="w-full p-2.5 font-mono text-xs border border-slate-300 rounded-lg"
             />
@@ -415,7 +516,7 @@ export const SequencesPage: React.FC = () => {
             </label>
             <textarea
               value={stepVarsJson}
-              onChange={(e) => setStepVarsJson(e.target.value)}
+              onChange={(e) => handleStepVarsChange(e.target.value)}
               rows={4}
               className="w-full p-2.5 font-mono text-xs border border-slate-300 rounded-lg"
             />

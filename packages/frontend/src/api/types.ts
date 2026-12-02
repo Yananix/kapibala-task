@@ -97,6 +97,8 @@ export interface SequenceDto {
   id: string;
   name: string;
   steps: SequenceStepDef[];
+  vars?: Record<string, string>;
+  stepVars?: Record<string, Record<string, string>>;
   createdAt?: string;
 }
 
