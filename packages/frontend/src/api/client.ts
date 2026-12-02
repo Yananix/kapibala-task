@@ -21,12 +21,37 @@ let accessToken: string | null = null;
 let inFlightRefresh: Promise<string | null> | null = null;
 let onAuthLost: (() => void) | null = null;
 
+// F12: Cross-tab token synchronization so sibling tabs don't race POST /api/auth/refresh
+const authChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('kapibala-auth') : null;
+
+if (authChannel) {
+  authChannel.onmessage = (ev: MessageEvent) => {
+    const data = ev.data as { type?: string; token?: string | null } | null;
+    if (data?.type === 'token_updated') {
+      accessToken = data.token ?? null;
+      if (accessToken === null) {
+        onAuthLost?.();
+      }
+    }
+  };
+}
+
+function broadcastToken(token: string | null): void {
+  try {
+    authChannel?.postMessage({ type: 'token_updated', token });
+  } catch {
+    // Ignore closed channel
+  }
+}
+
 export function getAccessToken(): string | null {
   return accessToken;
 }
 
 export function setAccessToken(token: string | null): void {
   accessToken = token;
+  broadcastToken(token);
 }
 
 export function setOnAuthLost(cb: (() => void) | null): void {
@@ -49,17 +74,21 @@ export async function refreshAccessToken(): Promise<string | null> {
       });
       if (!res.ok) {
         accessToken = null;
+        broadcastToken(null);
         return null;
       }
       const data = (await res.json()) as { accessToken?: string };
       if (!data.accessToken) {
         accessToken = null;
+        broadcastToken(null);
         return null;
       }
       accessToken = data.accessToken;
+      broadcastToken(accessToken);
       return accessToken;
     } catch {
       accessToken = null;
+      broadcastToken(null);
       return null;
     } finally {
       inFlightRefresh = null;
@@ -95,7 +124,8 @@ export async function apiRequest<T>(
     });
   };
 
-  let res = await exec(accessToken);
+  const usedToken = accessToken;
+  let res = await exec(usedToken);
 
   if (
     res.status === 401 &&
@@ -103,7 +133,9 @@ export async function apiRequest<T>(
     !url.startsWith('/api/auth/login') &&
     !url.startsWith('/api/auth/refresh')
   ) {
-    const nextToken = await refreshAccessToken();
+    // F12: If another request/tab already rotated accessToken while we were in flight, retry with it first
+    const nextToken =
+      accessToken && accessToken !== usedToken ? accessToken : await refreshAccessToken();
     if (nextToken) {
       res = await exec(nextToken);
     } else {

@@ -18,7 +18,10 @@ interface ClientState {
   ws: WebSocket;
   authenticated: boolean;
   replaying: boolean;
+  sessionId: string | null;
+  expMs: number;
   lastSentSeq: number;
+  sentSeqs: Set<number>;
   buffer: WsEventFrame[];
 }
 
@@ -38,15 +41,31 @@ export function registerWebSocketServer(options: {
     }
   }
 
+  function trackAndSend(state: ClientState, frame: WsEventFrame): void {
+    // F9: Ephemeral alerts (seq === 0) pass through immediately without affecting seq cursor
+    if (frame.seq === 0) {
+      sendJson(state.ws, frame);
+      return;
+    }
+    if (state.sentSeqs.has(frame.seq)) return;
+    state.sentSeqs.add(frame.seq);
+    if (state.sentSeqs.size > 4096) {
+      const oldest = state.sentSeqs.values().next().value;
+      if (oldest !== undefined) state.sentSeqs.delete(oldest);
+    }
+    if (frame.seq > state.lastSentSeq) {
+      state.lastSentSeq = frame.seq;
+    }
+    sendJson(state.ws, frame);
+  }
+
   function deliverToClient(state: ClientState, frame: WsEventFrame): void {
     if (!state.authenticated) return;
     if (state.replaying) {
       state.buffer.push(frame);
       return;
     }
-    if (frame.seq <= state.lastSentSeq) return;
-    state.lastSentSeq = frame.seq;
-    sendJson(state.ws, frame);
+    trackAndSend(state, frame);
   }
 
   const unsubscribeBus = eventBus.subscribe((frame) => {
@@ -55,12 +74,56 @@ export function registerWebSocketServer(options: {
     }
   });
 
+  // F12: Immediately terminate WS connections belonging to a revoked/logged-out session
+  const unsubscribeRevoked = authService.onSessionRevoked((revokedSessionId) => {
+    for (const state of clients) {
+      if (state.authenticated && state.sessionId === revokedSessionId) {
+        state.ws.close(4001, 'Session revoked');
+      }
+    }
+  });
+
+  // F12: Periodically enforce access token expiry and cross-instance session revocation
+  const sessionCheckTimer = setInterval(async () => {
+    const now = Date.now();
+    const activeSessionIds = new Set<string>();
+    for (const state of clients) {
+      if (!state.authenticated || !state.sessionId) continue;
+      if (state.expMs > 0 && state.expMs <= now) {
+        state.ws.close(4001, 'Token expired');
+        continue;
+      }
+      activeSessionIds.add(state.sessionId);
+    }
+    if (activeSessionIds.size === 0) return;
+    try {
+      const res = await pool.query<{ id: string }>(
+        `SELECT id FROM auth_sessions
+         WHERE id = ANY($1::uuid[]) AND revoked_at IS NOT NULL`,
+        [Array.from(activeSessionIds)],
+      );
+      if (res.rows.length > 0) {
+        const revoked = new Set(res.rows.map((r) => r.id));
+        for (const state of clients) {
+          if (state.authenticated && state.sessionId && revoked.has(state.sessionId)) {
+            state.ws.close(4001, 'Session revoked');
+          }
+        }
+      }
+    } catch {
+      // Ignore transient DB errors during periodic check
+    }
+  }, 2000);
+
   wss.on('connection', (ws) => {
     const state: ClientState = {
       ws,
       authenticated: false,
       replaying: false,
+      sessionId: null,
+      expMs: 0,
       lastSentSeq: 0,
+      sentSeqs: new Set<number>(),
       buffer: [],
     };
     clients.add(state);
@@ -95,8 +158,9 @@ export function registerWebSocketServer(options: {
         return;
       }
 
+      let authUser;
       try {
-        await authService.verifyAccessTokenActive(parsed.data.accessToken);
+        authUser = await authService.verifyAccessTokenActive(parsed.data.accessToken);
       } catch {
         clearTimeout(authTimeout);
         sendJson(ws, { type: 'auth', success: false });
@@ -106,6 +170,8 @@ export function registerWebSocketServer(options: {
 
       clearTimeout(authTimeout);
       state.authenticated = true;
+      state.sessionId = authUser.sessionId;
+      state.expMs = authUser.expMs;
 
       if (parsed.data.sinceSeq !== undefined) {
         state.replaying = true;
@@ -113,17 +179,11 @@ export function registerWebSocketServer(options: {
         try {
           const missed = await eventBus.getEventsSince(pool, parsed.data.sinceSeq);
           for (const frame of missed) {
-            if (frame.seq > state.lastSentSeq) {
-              state.lastSentSeq = frame.seq;
-              sendJson(ws, frame);
-            }
+            trackAndSend(state, frame);
           }
           state.buffer.sort((a, b) => a.seq - b.seq);
           for (const frame of state.buffer) {
-            if (frame.seq > state.lastSentSeq) {
-              state.lastSentSeq = frame.seq;
-              sendJson(ws, frame);
-            }
+            trackAndSend(state, frame);
           }
           state.buffer = [];
           state.replaying = false;
@@ -160,6 +220,8 @@ export function registerWebSocketServer(options: {
   app.server.on('upgrade', onUpgrade);
 
   app.addHook('onClose', async () => {
+    clearInterval(sessionCheckTimer);
+    unsubscribeRevoked();
     unsubscribeBus();
     app.server.off('upgrade', onUpgrade);
     for (const state of clients) {

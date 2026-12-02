@@ -73,10 +73,12 @@ export class GatewayClient {
       if (err instanceof Error && err.name === 'AbortError') {
         throw new GatewayError(504, 'NETWORK_TIMEOUT', 'Gateway request timed out');
       }
+      // F6: Transport/socket errors where no HTTP response was received have UNKNOWN outcome;
+      // treat as NETWORK_TIMEOUT (never blindly re-send without by-client-id verification).
       throw new GatewayError(
-        503,
-        'SERVICE_UNAVAILABLE',
-        err instanceof Error ? err.message : 'Gateway request failed',
+        504,
+        'NETWORK_TIMEOUT',
+        err instanceof Error ? err.message : 'Gateway transport error (outcome unknown)',
       );
     } finally {
       clearTimeout(timer);
@@ -152,10 +154,12 @@ export class GatewayClient {
     gatewayGroupId: string,
     params: { accountId: string; clientMsgId: string; text: string },
   ): Promise<{ accepted: boolean }> {
+    // F6: Keep send timeout strictly below orphan-reconcile threshold & 5s SLA
     return this.requestJson<{ accepted: boolean }>(
       'POST',
       `/groups/${encodeURIComponent(gatewayGroupId)}/send`,
       params,
+      3_000,
     );
   }
 

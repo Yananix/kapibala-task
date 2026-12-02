@@ -23,6 +23,7 @@ export const AGENT_TOOLS = [
         limit: { type: 'number', description: 'Number of recent messages to fetch (max 50)' },
       },
       required: ['limit'],
+      additionalProperties: false,
     },
   },
   {
@@ -35,6 +36,7 @@ export const AGENT_TOOLS = [
         idempotency_key: { type: 'string', description: 'Unique key to deduplicate retries within this run' },
       },
       required: ['text', 'idempotency_key'],
+      additionalProperties: false,
     },
   },
   {
@@ -47,6 +49,7 @@ export const AGENT_TOOLS = [
         reason: { type: 'string', description: 'Reason for removing the user' },
       },
       required: ['platform_user_id', 'reason'],
+      additionalProperties: false,
     },
   },
   {
@@ -58,6 +61,7 @@ export const AGENT_TOOLS = [
         summary: { type: 'string', description: 'Short summary of actions taken' },
       },
       required: ['summary'],
+      additionalProperties: false,
     },
   },
 ] as const;
@@ -114,10 +118,40 @@ interface AgentRunRow {
   last_get_recent_limit: number | null;
 }
 
-function truncateUtf8(str: string, maxBytes: number): string {
+/**
+ * F10: Exact UTF-8 byte truncation that never splits a multi-byte character
+ * (so Buffer.byteLength(result, 'utf8') is ALWAYS <= maxBytes).
+ */
+export function truncateUtf8Exact(str: string, maxBytes: number): string {
   const buf = Buffer.from(str, 'utf8');
   if (buf.length <= maxBytes) return str;
-  return buf.subarray(0, maxBytes).toString('utf8');
+  let end = maxBytes;
+  // Walk back past UTF-8 continuation bytes (10xxxxxx)
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  // Check if leading byte at `end` starts a multi-byte sequence that doesn't fit
+  if (end > 0) {
+    let start = end - 1;
+    while (start > 0 && (buf[start] & 0xc0) === 0x80) {
+      start -= 1;
+    }
+    const lead = buf[start];
+    const seqLen =
+      (lead & 0x80) === 0
+        ? 1
+        : (lead & 0xe0) === 0xc0
+          ? 2
+          : (lead & 0xf0) === 0xe0
+            ? 3
+            : (lead & 0xf8) === 0xf0
+              ? 4
+              : 1;
+    if (start + seqLen > maxBytes) {
+      end = start;
+    }
+  }
+  return buf.subarray(0, end).toString('utf8');
 }
 
 function truncateChars(str: string, maxChars: number): string {
@@ -129,10 +163,42 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * F10: Enforces <= 8KB on ALL tool_result content strings uniformly.
+ */
+function clampToolResultContent(content: string): string {
+  if (Buffer.byteLength(content, 'utf8') <= MAX_TOOL_RESULT_BYTES) {
+    return content;
+  }
+  try {
+    const parsed = JSON.parse(content) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const compact: Record<string, unknown> = {
+        code: typeof parsed.code === 'string' ? parsed.code : undefined,
+        message:
+          typeof parsed.message === 'string'
+            ? truncateUtf8Exact(parsed.message, 4096)
+            : undefined,
+        truncated: true,
+      };
+      const serialized = JSON.stringify(compact);
+      if (Buffer.byteLength(serialized, 'utf8') <= MAX_TOOL_RESULT_BYTES) {
+        return serialized;
+      }
+    }
+  } catch {
+    // Fallback to raw truncation
+  }
+  return JSON.stringify({
+    truncated: true,
+    content: truncateUtf8Exact(content, MAX_TOOL_RESULT_BYTES - 64),
+  });
+}
+
 function makeToolErrorJson(code: string, message: string, hint?: string): string {
   const obj: Record<string, string> = { code, message };
   if (hint) obj.hint = hint;
-  return JSON.stringify(obj);
+  return clampToolResultContent(JSON.stringify(obj));
 }
 
 export class AgentService {
@@ -145,9 +211,11 @@ export class AgentService {
   private readonly wallClockLimitMs: number;
   private readonly auditTimeoutMs: number;
   private readonly sendWaitMs: number;
+  private readonly instanceId = `agent_${randomUUID()}`;
 
   private readonly activeRunIds = new Set<string>();
   private readonly activePromises = new Set<Promise<void>>();
+  private leasePoller: NodeJS.Timeout | null = null;
   private stopped = false;
 
   constructor(options: {
@@ -172,8 +240,19 @@ export class AgentService {
     this.sendWaitMs = options.sendWaitMs ?? 5_000;
   }
 
+  startLeasePoller(intervalMs = 1500): void {
+    if (this.leasePoller) return;
+    this.leasePoller = setInterval(() => {
+      void this.resumeRunningRuns().catch(() => {});
+    }, intervalMs);
+  }
+
   async stop(): Promise<void> {
     this.stopped = true;
+    if (this.leasePoller) {
+      clearInterval(this.leasePoller);
+      this.leasePoller = null;
+    }
     await Promise.allSettled(Array.from(this.activePromises));
   }
 
@@ -276,6 +355,8 @@ export class AgentService {
   }): Promise<void> {
     if (this.stopped) return;
 
+    // Pending row is already atomically inserted by MessageService.handleInboundMessageEventInTx;
+    // keep idempotent upsert here in case called directly.
     const groupRes = await this.pool.query<{ status: string; agent_enabled: boolean }>(
       'SELECT status, agent_enabled FROM groups WHERE id = $1',
       [msg.groupId],
@@ -297,14 +378,18 @@ export class AgentService {
 
   async resumeRunningRuns(): Promise<void> {
     if (this.stopped) return;
+    // F5: Only claim running runs whose DB lease is unclaimed or expired (multi-instance safe!)
     const res = await this.pool.query<{ id: string }>(
-      "SELECT id FROM agent_runs WHERE status = 'running' ORDER BY created_at ASC",
+      `SELECT id FROM agent_runs
+       WHERE status = 'running'
+         AND (lease_until IS NULL OR lease_until <= NOW() OR lease_owner = $1)
+       ORDER BY created_at ASC`,
+      [this.instanceId],
     );
     for (const row of res.rows) {
-      this.launchRunLoop(row.id);
+      void this.claimAndLaunchRun(row.id);
     }
 
-    // Also start runs for any groups with unclaimed pending messages and no running run
     const pendingGroups = await this.pool.query<{ group_id: string }>(
       `SELECT DISTINCT p.group_id
        FROM agent_pending_messages p
@@ -384,9 +469,9 @@ export class AgentService {
         ];
 
         await client.query(
-          `INSERT INTO agent_runs (id, group_id, status, messages_history)
-           VALUES ($1, $2, 'running', $3::jsonb)`,
-          [runId, groupId, JSON.stringify(initialHistory)],
+          `INSERT INTO agent_runs (id, group_id, status, messages_history, lease_owner, lease_until)
+           VALUES ($1, $2, 'running', $3::jsonb, $4, NOW() + INTERVAL '30 seconds')`,
+          [runId, groupId, JSON.stringify(initialHistory), this.instanceId],
         );
 
         const pendingIds = pendingRes.rows.map((r) => r.id);
@@ -405,7 +490,6 @@ export class AgentService {
         return { runId, ev };
       });
     } catch (err) {
-      // Unique violation 23505 means another instance/worker already started a running run for this group!
       const pgCode = (err as { code?: string })?.code;
       if (pgCode === '23505') {
         return null;
@@ -420,12 +504,36 @@ export class AgentService {
     return created.runId;
   }
 
+  private async claimAndLaunchRun(runId: string): Promise<void> {
+    if (this.activeRunIds.has(runId) || this.stopped) return;
+    const claimed = await this.pool.query<{ id: string }>(
+      `UPDATE agent_runs
+       SET lease_owner = $2, lease_until = NOW() + INTERVAL '30 seconds', updated_at = NOW()
+       WHERE id = $1
+         AND status = 'running'
+         AND (lease_until IS NULL OR lease_until <= NOW() OR lease_owner = $2)
+       RETURNING id`,
+      [runId, this.instanceId],
+    );
+    if (claimed.rowCount && claimed.rowCount > 0) {
+      this.launchRunLoop(runId);
+    }
+  }
+
   private launchRunLoop(runId: string): void {
     if (this.activeRunIds.has(runId) || this.stopped) return;
     this.activeRunIds.add(runId);
 
     const promise = this.executeRun(runId)
-      .catch(() => {})
+      .catch(async () => {
+        // F5: On unexpected error, release DB lease so another tick/instance can reclaim cleanly
+        await this.pool
+          .query(
+            `UPDATE agent_runs SET lease_owner = NULL, lease_until = NULL WHERE id = $1 AND lease_owner = $2`,
+            [runId, this.instanceId],
+          )
+          .catch(() => {});
+      })
       .finally(() => {
         this.activeRunIds.delete(runId);
         this.activePromises.delete(promise);
@@ -433,118 +541,171 @@ export class AgentService {
     this.activePromises.add(promise);
   }
 
-  private async finishRun(params: {
+  /**
+   * F5: Atomically commits step record + run checkpoint + optional terminal finish + WS event
+   * inside ONE PostgreSQL transaction.
+   */
+  private async commitStepTransaction(params: {
     runId: string;
     groupId: string;
-    status: Exclude<AgentRunStatus, 'running'>;
-    endReason: AgentRunEndReason;
-    summary?: string | null;
-    elapsedActiveMs: number;
+    step?: {
+      stepIndex: number;
+      kind: AgentStepKind;
+      toolUseId?: string | null;
+      name?: string | null;
+      input?: Record<string, unknown> | null;
+      resultSummary?: string | null;
+      isError?: boolean;
+      errorCode?: string | null;
+      auditVerdict?: string | null;
+      rawResponse?: string | null;
+    };
+    checkpoint?: {
+      messagesHistory: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }>;
+      stepCount: number;
+      consecutiveProtocolErrors: number;
+      elapsedActiveMs: number;
+      usedToolUseIds: string[];
+      repeatedGetRecentCount: number;
+      lastGetRecentLimit: number | null;
+    };
+    finish?: {
+      status: Exclude<AgentRunStatus, 'running'>;
+      endReason: AgentRunEndReason;
+      summary?: string | null;
+      elapsedActiveMs: number;
+    };
   }): Promise<void> {
-    const ev = await withTransaction(this.pool, async (client) => {
-      await client.query(
-        `UPDATE agent_runs
-         SET status = $2,
-             end_reason = $3,
-             summary = COALESCE($4, summary),
-             elapsed_active_ms = $5,
-             updated_at = NOW()
-         WHERE id = $1 AND status = 'running'`,
-        [
-          params.runId,
-          params.status,
-          params.endReason,
-          params.summary ?? null,
-          Math.max(0, Math.round(params.elapsedActiveMs)),
-        ],
-      );
-      return recordEvent(client, 'agent_run', {
-        runId: params.runId,
-        groupId: params.groupId,
-        status: params.status,
-        endReason: params.endReason,
-      });
+    const events = await withTransaction(this.pool, async (client) => {
+      const emitted: WsEventFrame[] = [];
+
+      if (params.step) {
+        const s = params.step;
+        await client.query(
+          `INSERT INTO agent_run_steps (
+             run_id, step_index, kind, tool_use_id, name, input,
+             result_summary, is_error, error_code, audit_verdict, raw_response
+           )
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)`,
+          [
+            params.runId,
+            s.stepIndex,
+            s.kind,
+            s.toolUseId ?? null,
+            s.name ?? null,
+            s.input ? JSON.stringify(s.input) : null,
+            s.resultSummary !== undefined && s.resultSummary !== null
+              ? truncateChars(s.resultSummary, MAX_SUMMARY_CHARS)
+              : null,
+            s.isError ?? false,
+            s.errorCode ?? null,
+            s.auditVerdict ?? null,
+            s.rawResponse !== undefined && s.rawResponse !== null
+              ? truncateUtf8Exact(s.rawResponse, MAX_RAW_RESPONSE_BYTES)
+              : null,
+          ],
+        );
+      }
+
+      if (params.checkpoint) {
+        const c = params.checkpoint;
+        await client.query(
+          `UPDATE agent_runs
+           SET messages_history = $2::jsonb,
+               step_count = $3,
+               consecutive_protocol_errors = $4,
+               elapsed_active_ms = $5,
+               used_tool_use_ids = $6::jsonb,
+               repeated_get_recent_count = $7,
+               last_get_recent_limit = $8,
+               lease_until = NOW() + INTERVAL '30 seconds',
+               updated_at = NOW()
+           WHERE id = $1`,
+          [
+            params.runId,
+            JSON.stringify(c.messagesHistory),
+            c.stepCount,
+            c.consecutiveProtocolErrors,
+            Math.max(0, Math.round(c.elapsedActiveMs)),
+            JSON.stringify(c.usedToolUseIds),
+            c.repeatedGetRecentCount,
+            c.lastGetRecentLimit,
+          ],
+        );
+      }
+
+      if (params.finish) {
+        const f = params.finish;
+        await client.query(
+          `UPDATE agent_runs
+           SET status = $2,
+               end_reason = $3,
+               summary = COALESCE($4, summary),
+               elapsed_active_ms = $5,
+               lease_owner = NULL,
+               lease_until = NULL,
+               updated_at = NOW()
+           WHERE id = $1 AND status = 'running'`,
+          [
+            params.runId,
+            f.status,
+            f.endReason,
+            f.summary ?? null,
+            Math.max(0, Math.round(f.elapsedActiveMs)),
+          ],
+        );
+        emitted.push(
+          await recordEvent(client, 'agent_run', {
+            runId: params.runId,
+            groupId: params.groupId,
+            status: f.status,
+            endReason: f.endReason,
+          }),
+        );
+      } else if (params.step) {
+        // Emit step progress so AgentRunDetailPage updates live during running state (A5 #12)
+        emitted.push(
+          await recordEvent(client, 'agent_run', {
+            runId: params.runId,
+            groupId: params.groupId,
+            status: 'running',
+            endReason: null,
+          }),
+        );
+      }
+
+      return emitted;
     });
 
-    this.eventBus.publish(ev);
+    if (events.length > 0) {
+      this.eventBus.publish(events);
+    }
 
-    // Immediately trigger next run if pending messages accumulated while this run was active
-    if (!this.stopped) {
+    if (params.finish && !this.stopped) {
       void this.tryStartRunForGroup(params.groupId).catch(() => {});
     }
   }
 
-  private async recordStep(params: {
-    runId: string;
-    stepIndex: number;
-    kind: AgentStepKind;
-    toolUseId?: string | null;
-    name?: string | null;
-    input?: Record<string, unknown> | null;
-    resultSummary?: string | null;
-    isError?: boolean;
-    errorCode?: string | null;
-    auditVerdict?: string | null;
-    rawResponse?: string | null;
-  }): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO agent_run_steps (
-         run_id, step_index, kind, tool_use_id, name, input,
-         result_summary, is_error, error_code, audit_verdict, raw_response
-       )
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)`,
-      [
-        params.runId,
-        params.stepIndex,
-        params.kind,
-        params.toolUseId ?? null,
-        params.name ?? null,
-        params.input ? JSON.stringify(params.input) : null,
-        params.resultSummary !== undefined && params.resultSummary !== null
-          ? truncateChars(params.resultSummary, MAX_SUMMARY_CHARS)
-          : null,
-        params.isError ?? false,
-        params.errorCode ?? null,
-        params.auditVerdict ?? null,
-        params.rawResponse !== undefined && params.rawResponse !== null
-          ? truncateUtf8(params.rawResponse, MAX_RAW_RESPONSE_BYTES)
-          : null,
-      ],
+  private async isGroupStillAgentActive(groupId: string): Promise<{
+    active: boolean;
+    autoKickEnabled: boolean;
+    gatewayGroupId: string;
+  }> {
+    const res = await this.pool.query<{
+      status: string;
+      agent_enabled: boolean;
+      auto_kick_enabled: boolean;
+      gateway_group_id: string;
+    }>(
+      'SELECT status, agent_enabled, auto_kick_enabled, gateway_group_id FROM groups WHERE id = $1',
+      [groupId],
     );
-  }
-
-  private async saveRunCheckpoint(run: {
-    id: string;
-    messagesHistory: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }>;
-    stepCount: number;
-    consecutiveProtocolErrors: number;
-    elapsedActiveMs: number;
-    usedToolUseIds: string[];
-    repeatedGetRecentCount: number;
-    lastGetRecentLimit: number | null;
-  }): Promise<void> {
-    await this.pool.query(
-      `UPDATE agent_runs
-       SET messages_history = $2::jsonb,
-           step_count = $3,
-           consecutive_protocol_errors = $4,
-           elapsed_active_ms = $5,
-           used_tool_use_ids = $6::jsonb,
-           repeated_get_recent_count = $7,
-           last_get_recent_limit = $8,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [
-        run.id,
-        JSON.stringify(run.messagesHistory),
-        run.stepCount,
-        run.consecutiveProtocolErrors,
-        Math.max(0, Math.round(run.elapsedActiveMs)),
-        JSON.stringify(run.usedToolUseIds),
-        run.repeatedGetRecentCount,
-        run.lastGetRecentLimit,
-      ],
-    );
+    const grp = res.rows[0];
+    return {
+      active: Boolean(grp && grp.status === 'active' && grp.agent_enabled),
+      autoKickEnabled: Boolean(grp?.auto_kick_enabled),
+      gatewayGroupId: grp?.gateway_group_id ?? '',
+    };
   }
 
   private async executeRun(runId: string): Promise<void> {
@@ -563,6 +724,7 @@ export class AgentService {
     const baseElapsedMs = Number(row.elapsed_active_ms ?? 0);
     const sessionStartMs = Date.now();
     const getActiveMs = () => baseElapsedMs + (Date.now() - sessionStartMs);
+    const getRemainingMs = () => Math.max(0, this.wallClockLimitMs - getActiveMs());
 
     const messagesHistory = Array.isArray(row.messages_history) ? [...row.messages_history] : [];
     let stepCount = row.step_count;
@@ -571,186 +733,147 @@ export class AgentService {
     let repeatedGetRecentCount = row.repeated_get_recent_count;
     let lastGetRecentLimit = row.last_get_recent_limit;
 
+    const currentCheckpoint = () => ({
+      messagesHistory,
+      stepCount,
+      consecutiveProtocolErrors,
+      elapsedActiveMs: getActiveMs(),
+      usedToolUseIds,
+      repeatedGetRecentCount,
+      lastGetRecentLimit,
+    });
+
     while (!this.stopped) {
-      // Check wall-clock budget (60s active, excluding downtime)
-      if (getActiveMs() >= this.wallClockLimitMs) {
-        await this.finishRun({
+      if (getRemainingMs() <= 0) {
+        await this.commitStepTransaction({
           runId,
           groupId,
-          status: 'failed',
-          endReason: 'wall_clock',
-          elapsedActiveMs: getActiveMs(),
+          finish: { status: 'failed', endReason: 'wall_clock', elapsedActiveMs: getActiveMs() },
         });
         return;
       }
 
-      // Check step budget (max 12)
       if (stepCount >= MAX_STEPS) {
-        await this.finishRun({
+        await this.commitStepTransaction({
           runId,
           groupId,
-          status: 'failed',
-          endReason: 'budget_exhausted',
-          elapsedActiveMs: getActiveMs(),
+          finish: { status: 'failed', endReason: 'budget_exhausted', elapsedActiveMs: getActiveMs() },
         });
         return;
       }
 
-      // Check external cancellation (group unreachable or agentEnabled turned off)
-      const groupCheck = await this.pool.query<{
-        status: string;
-        agent_enabled: boolean;
-        auto_kick_enabled: boolean;
-        gateway_group_id: string;
-      }>(
-        'SELECT status, agent_enabled, auto_kick_enabled, gateway_group_id FROM groups WHERE id = $1',
-        [groupId],
-      );
-      const grp = groupCheck.rows[0];
-      if (!grp || grp.status !== 'active' || !grp.agent_enabled) {
-        await this.finishRun({
+      const grpState = await this.isGroupStillAgentActive(groupId);
+      if (!grpState.active) {
+        await this.commitStepTransaction({
           runId,
           groupId,
-          status: 'cancelled',
-          endReason: 'cancelled',
-          elapsedActiveMs: getActiveMs(),
+          finish: { status: 'cancelled', endReason: 'cancelled', elapsedActiveMs: getActiveMs() },
         });
         return;
       }
 
-      // Perform one /agent/turn round-trip
       stepCount += 1;
-      const turnRes = await this.callAgentTurn(runId, messagesHistory);
+      const effectiveTurnTimeout = Math.min(this.turnTimeoutMs, getRemainingMs());
+      const turnRes = await this.callAgentTurn(runId, messagesHistory, effectiveTurnTimeout);
+
+      // F10: If total wall-clock expired during turn, terminate with wall_clock
+      if (getRemainingMs() <= 0) {
+        await this.commitStepTransaction({
+          runId,
+          groupId,
+          finish: { status: 'failed', endReason: 'wall_clock', elapsedActiveMs: getActiveMs() },
+        });
+        return;
+      }
 
       if (turnRes.kind === 'timeout') {
         consecutiveProtocolErrors += 1;
-        await this.recordStep({
-          runId,
-          stepIndex: stepCount,
-          kind: 'protocol_error',
-          isError: true,
-          errorCode: 'TURN_TIMEOUT',
-          resultSummary: 'Agent turn timed out',
-          rawResponse: '',
-        });
         messagesHistory.push({
           role: 'user',
           content: [{ type: 'text', text: 'PROTOCOL_ERROR TURN_TIMEOUT: Agent turn timed out; please respond promptly.' }],
         });
-        await this.saveRunCheckpoint({
-          id: runId,
-          messagesHistory,
-          stepCount,
-          consecutiveProtocolErrors,
-          elapsedActiveMs: getActiveMs(),
-          usedToolUseIds,
-          repeatedGetRecentCount,
-          lastGetRecentLimit,
+        const hitLimit = consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS;
+        await this.commitStepTransaction({
+          runId,
+          groupId,
+          step: {
+            stepIndex: stepCount,
+            kind: 'protocol_error',
+            isError: true,
+            errorCode: 'TURN_TIMEOUT',
+            resultSummary: 'Agent turn timed out',
+            rawResponse: '',
+          },
+          checkpoint: currentCheckpoint(),
+          finish: hitLimit
+            ? { status: 'failed', endReason: 'protocol_errors', elapsedActiveMs: getActiveMs() }
+            : undefined,
         });
-
-        if (consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS) {
-          await this.finishRun({
-            runId,
-            groupId,
-            status: 'failed',
-            endReason: 'protocol_errors',
-            elapsedActiveMs: getActiveMs(),
-          });
-          return;
-        }
+        if (hitLimit) return;
         continue;
       }
 
       if (turnRes.kind === 'bad_json') {
         consecutiveProtocolErrors += 1;
-        await this.recordStep({
-          runId,
-          stepIndex: stepCount,
-          kind: 'protocol_error',
-          isError: true,
-          errorCode: 'BAD_JSON',
-          resultSummary: turnRes.reason,
-          rawResponse: turnRes.rawResponse,
-        });
         messagesHistory.push({
           role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: `PROTOCOL_ERROR BAD_JSON: ${turnRes.reason}`,
-            },
-          ],
+          content: [{ type: 'text', text: `PROTOCOL_ERROR BAD_JSON: ${turnRes.reason}` }],
         });
-        await this.saveRunCheckpoint({
-          id: runId,
-          messagesHistory,
-          stepCount,
-          consecutiveProtocolErrors,
-          elapsedActiveMs: getActiveMs(),
-          usedToolUseIds,
-          repeatedGetRecentCount,
-          lastGetRecentLimit,
+        const hitLimit = consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS;
+        await this.commitStepTransaction({
+          runId,
+          groupId,
+          step: {
+            stepIndex: stepCount,
+            kind: 'protocol_error',
+            isError: true,
+            errorCode: 'BAD_JSON',
+            resultSummary: turnRes.reason,
+            rawResponse: turnRes.rawResponse,
+          },
+          checkpoint: currentCheckpoint(),
+          finish: hitLimit
+            ? { status: 'failed', endReason: 'protocol_errors', elapsedActiveMs: getActiveMs() }
+            : undefined,
         });
-
-        if (consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS) {
-          await this.finishRun({
-            runId,
-            groupId,
-            status: 'failed',
-            endReason: 'protocol_errors',
-            elapsedActiveMs: getActiveMs(),
-          });
-          return;
-        }
+        if (hitLimit) return;
         continue;
       }
 
-      // Handle end_turn
+      // Handle end_turn (F10: re-check external state before finishing as final!)
       if (turnRes.kind === 'end_turn') {
         consecutiveProtocolErrors = 0;
-        await this.recordStep({
-          runId,
-          stepIndex: stepCount,
-          kind: 'final',
-          resultSummary: turnRes.text,
-          rawResponse: turnRes.rawResponse,
-        });
-        await this.saveRunCheckpoint({
-          id: runId,
-          messagesHistory,
-          stepCount,
-          consecutiveProtocolErrors,
-          elapsedActiveMs: getActiveMs(),
-          usedToolUseIds,
-          repeatedGetRecentCount,
-          lastGetRecentLimit,
-        });
-        await this.finishRun({
+        const postGrp = await this.isGroupStillAgentActive(groupId);
+        await this.commitStepTransaction({
           runId,
           groupId,
-          status: 'finished',
-          endReason: 'final',
-          summary: turnRes.text,
-          elapsedActiveMs: getActiveMs(),
+          step: {
+            stepIndex: stepCount,
+            kind: 'final',
+            resultSummary: turnRes.text,
+            rawResponse: turnRes.rawResponse,
+          },
+          checkpoint: currentCheckpoint(),
+          finish: postGrp.active
+            ? {
+                status: 'finished',
+                endReason: 'final',
+                summary: turnRes.text,
+                elapsedActiveMs: getActiveMs(),
+              }
+            : {
+                status: 'cancelled',
+                endReason: 'cancelled',
+                elapsedActiveMs: getActiveMs(),
+              },
         });
         return;
       }
 
-      // Handle tool_use
       const { toolUseId, name, input, rawResponse } = turnRes;
 
-      // Duplicate tool_use.id -> protocol error (do NOT append assistant block)
       if (usedToolUseIds.includes(toolUseId)) {
         consecutiveProtocolErrors += 1;
-        await this.recordStep({
-          runId,
-          stepIndex: stepCount,
-          kind: 'protocol_error',
-          isError: true,
-          errorCode: 'DUPLICATE_TOOL_USE_ID',
-          resultSummary: `Duplicate tool_use.id "${toolUseId}"`,
-          rawResponse,
-        });
         messagesHistory.push({
           role: 'user',
           content: [
@@ -760,41 +883,34 @@ export class AgentService {
             },
           ],
         });
-        await this.saveRunCheckpoint({
-          id: runId,
-          messagesHistory,
-          stepCount,
-          consecutiveProtocolErrors,
-          elapsedActiveMs: getActiveMs(),
-          usedToolUseIds,
-          repeatedGetRecentCount,
-          lastGetRecentLimit,
+        const hitLimit = consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS;
+        await this.commitStepTransaction({
+          runId,
+          groupId,
+          step: {
+            stepIndex: stepCount,
+            kind: 'protocol_error',
+            isError: true,
+            errorCode: 'DUPLICATE_TOOL_USE_ID',
+            resultSummary: `Duplicate tool_use.id "${toolUseId}"`,
+            rawResponse,
+          },
+          checkpoint: currentCheckpoint(),
+          finish: hitLimit
+            ? { status: 'failed', endReason: 'protocol_errors', elapsedActiveMs: getActiveMs() }
+            : undefined,
         });
-
-        if (consecutiveProtocolErrors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS) {
-          await this.finishRun({
-            runId,
-            groupId,
-            status: 'failed',
-            endReason: 'protocol_errors',
-            elapsedActiveMs: getActiveMs(),
-          });
-          return;
-        }
+        if (hitLimit) return;
         continue;
       }
 
-      // Valid response resets consecutive protocol error counter
       consecutiveProtocolErrors = 0;
       usedToolUseIds.push(toolUseId);
-
-      // Append assistant tool_use block
       messagesHistory.push({
         role: 'assistant',
         content: [{ type: 'tool_use', id: toolUseId, name, input }],
       });
 
-      // Validate tool name & schema
       const knownToolNames = new Set(AGENT_TOOLS.map((t) => t.name));
       if (!knownToolNames.has(name as (typeof AGENT_TOOLS)[number]['name'])) {
         const errContent = makeToolErrorJson(
@@ -802,42 +918,14 @@ export class AgentService {
           `Unknown tool "${name}"`,
           'Use one of: get_recent_messages, send_message, kick_user, finish',
         );
-        await this.recordStep({
-          runId,
-          stepIndex: stepCount,
-          kind: 'tool_use',
-          toolUseId,
-          name,
-          input,
-          resultSummary: errContent,
-          isError: true,
-          errorCode: 'UNKNOWN_TOOL',
-          rawResponse,
-        });
         messagesHistory.push({
           role: 'user',
           content: [{ type: 'tool_result', tool_use_id: toolUseId, is_error: true, content: errContent }],
         });
-        await this.saveRunCheckpoint({
-          id: runId,
-          messagesHistory,
-          stepCount,
-          consecutiveProtocolErrors,
-          elapsedActiveMs: getActiveMs(),
-          usedToolUseIds,
-          repeatedGetRecentCount,
-          lastGetRecentLimit,
-        });
-        continue;
-      }
-
-      // Execute tool
-      if (name === 'finish') {
-        const parsed = FinishInputSchema.safeParse(input);
-        if (!parsed.success) {
-          const errContent = makeToolErrorJson('INVALID_INPUT', parsed.error.message);
-          await this.recordStep({
-            runId,
+        await this.commitStepTransaction({
+          runId,
+          groupId,
+          step: {
             stepIndex: stepCount,
             kind: 'tool_use',
             toolUseId,
@@ -845,53 +933,67 @@ export class AgentService {
             input,
             resultSummary: errContent,
             isError: true,
-            errorCode: 'INVALID_INPUT',
+            errorCode: 'UNKNOWN_TOOL',
             rawResponse,
-          });
+          },
+          checkpoint: currentCheckpoint(),
+        });
+        continue;
+      }
+
+      if (name === 'finish') {
+        const parsed = FinishInputSchema.safeParse(input);
+        if (!parsed.success) {
+          const errContent = makeToolErrorJson('INVALID_INPUT', parsed.error.message);
           messagesHistory.push({
             role: 'user',
             content: [{ type: 'tool_result', tool_use_id: toolUseId, is_error: true, content: errContent }],
           });
-          await this.saveRunCheckpoint({
-            id: runId,
-            messagesHistory,
-            stepCount,
-            consecutiveProtocolErrors,
-            elapsedActiveMs: getActiveMs(),
-            usedToolUseIds,
-            repeatedGetRecentCount,
-            lastGetRecentLimit,
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            step: {
+              stepIndex: stepCount,
+              kind: 'tool_use',
+              toolUseId,
+              name,
+              input,
+              resultSummary: errContent,
+              isError: true,
+              errorCode: 'INVALID_INPUT',
+              rawResponse,
+            },
+            checkpoint: currentCheckpoint(),
           });
           continue;
         }
 
-        await this.recordStep({
-          runId,
-          stepIndex: stepCount,
-          kind: 'final',
-          toolUseId,
-          name: 'finish',
-          input,
-          resultSummary: JSON.stringify({ ok: true }),
-          rawResponse,
-        });
-        await this.saveRunCheckpoint({
-          id: runId,
-          messagesHistory,
-          stepCount,
-          consecutiveProtocolErrors,
-          elapsedActiveMs: getActiveMs(),
-          usedToolUseIds,
-          repeatedGetRecentCount,
-          lastGetRecentLimit,
-        });
-        await this.finishRun({
+        const postGrp = await this.isGroupStillAgentActive(groupId);
+        await this.commitStepTransaction({
           runId,
           groupId,
-          status: 'finished',
-          endReason: 'final',
-          summary: parsed.data.summary,
-          elapsedActiveMs: getActiveMs(),
+          step: {
+            stepIndex: stepCount,
+            kind: 'final',
+            toolUseId,
+            name: 'finish',
+            input,
+            resultSummary: JSON.stringify({ ok: true }),
+            rawResponse,
+          },
+          checkpoint: currentCheckpoint(),
+          finish: postGrp.active
+            ? {
+                status: 'finished',
+                endReason: 'final',
+                summary: parsed.data.summary,
+                elapsedActiveMs: getActiveMs(),
+              }
+            : {
+                status: 'cancelled',
+                endReason: 'cancelled',
+                elapsedActiveMs: getActiveMs(),
+              },
         });
         return;
       }
@@ -900,31 +1002,25 @@ export class AgentService {
         const parsed = GetRecentInputSchema.safeParse(input);
         if (!parsed.success) {
           const errContent = makeToolErrorJson('INVALID_INPUT', parsed.error.message);
-          await this.recordStep({
-            runId,
-            stepIndex: stepCount,
-            kind: 'tool_use',
-            toolUseId,
-            name,
-            input,
-            resultSummary: errContent,
-            isError: true,
-            errorCode: 'INVALID_INPUT',
-            rawResponse,
-          });
           messagesHistory.push({
             role: 'user',
             content: [{ type: 'tool_result', tool_use_id: toolUseId, is_error: true, content: errContent }],
           });
-          await this.saveRunCheckpoint({
-            id: runId,
-            messagesHistory,
-            stepCount,
-            consecutiveProtocolErrors,
-            elapsedActiveMs: getActiveMs(),
-            usedToolUseIds,
-            repeatedGetRecentCount,
-            lastGetRecentLimit,
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            step: {
+              stepIndex: stepCount,
+              kind: 'tool_use',
+              toolUseId,
+              name,
+              input,
+              resultSummary: errContent,
+              isError: true,
+              errorCode: 'INVALID_INPUT',
+              rawResponse,
+            },
+            checkpoint: currentCheckpoint(),
           });
           continue;
         }
@@ -937,39 +1033,57 @@ export class AgentService {
           repeatedGetRecentCount = 1;
         }
 
+        // F15: Extract trigger msgIds from initial triggerContext so backdated trigger messages are never omitted
+        const triggerMsgIds: string[] = [];
+        const firstUserMsg = messagesHistory[0];
+        if (firstUserMsg && firstUserMsg.role === 'user') {
+          for (const blk of firstUserMsg.content) {
+            if (blk.type === 'text' && typeof blk.text === 'string') {
+              try {
+                const ctx = JSON.parse(blk.text) as {
+                  triggerMessages?: Array<{ msgId?: string }>;
+                };
+                if (Array.isArray(ctx.triggerMessages)) {
+                  for (const tm of ctx.triggerMessages) {
+                    if (typeof tm.msgId === 'string' && tm.msgId.length > 0) {
+                      triggerMsgIds.push(tm.msgId);
+                    }
+                  }
+                }
+              } catch {
+                // Non-JSON initial message
+              }
+            }
+          }
+        }
+
         const resultJson = await this.executeGetRecentMessages(
           groupId,
           clampedLimit,
           repeatedGetRecentCount >= 3,
+          triggerMsgIds,
         );
-        await this.recordStep({
-          runId,
-          stepIndex: stepCount,
-          kind: 'tool_use',
-          toolUseId,
-          name,
-          input,
-          resultSummary: resultJson,
-          rawResponse,
-        });
         messagesHistory.push({
           role: 'user',
           content: [{ type: 'tool_result', tool_use_id: toolUseId, content: resultJson }],
         });
-        await this.saveRunCheckpoint({
-          id: runId,
-          messagesHistory,
-          stepCount,
-          consecutiveProtocolErrors,
-          elapsedActiveMs: getActiveMs(),
-          usedToolUseIds,
-          repeatedGetRecentCount,
-          lastGetRecentLimit,
+        await this.commitStepTransaction({
+          runId,
+          groupId,
+          step: {
+            stepIndex: stepCount,
+            kind: 'tool_use',
+            toolUseId,
+            name,
+            input,
+            resultSummary: resultJson,
+            rawResponse,
+          },
+          checkpoint: currentCheckpoint(),
         });
         continue;
       }
 
-      // Reset repeated get_recent_messages counter when another tool is called
       repeatedGetRecentCount = 0;
       lastGetRecentLimit = null;
 
@@ -977,31 +1091,25 @@ export class AgentService {
         const parsed = SendMessageInputSchema.safeParse(input);
         if (!parsed.success) {
           const errContent = makeToolErrorJson('INVALID_INPUT', parsed.error.message);
-          await this.recordStep({
-            runId,
-            stepIndex: stepCount,
-            kind: 'tool_use',
-            toolUseId,
-            name,
-            input,
-            resultSummary: errContent,
-            isError: true,
-            errorCode: 'INVALID_INPUT',
-            rawResponse,
-          });
           messagesHistory.push({
             role: 'user',
             content: [{ type: 'tool_result', tool_use_id: toolUseId, is_error: true, content: errContent }],
           });
-          await this.saveRunCheckpoint({
-            id: runId,
-            messagesHistory,
-            stepCount,
-            consecutiveProtocolErrors,
-            elapsedActiveMs: getActiveMs(),
-            usedToolUseIds,
-            repeatedGetRecentCount,
-            lastGetRecentLimit,
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            step: {
+              stepIndex: stepCount,
+              kind: 'tool_use',
+              toolUseId,
+              name,
+              input,
+              resultSummary: errContent,
+              isError: true,
+              errorCode: 'INVALID_INPUT',
+              rawResponse,
+            },
+            checkpoint: currentCheckpoint(),
           });
           continue;
         }
@@ -1009,76 +1117,67 @@ export class AgentService {
         const sendOutcome = await this.executeSendMessageTool({
           runId,
           groupId,
-          toolUseId,
           text: parsed.data.text,
           idempotencyKey: parsed.data.idempotency_key,
-          getActiveMs,
+          getRemainingMs,
         });
 
-        if (sendOutcome.blocked) {
-          await this.recordStep({
+        if (sendOutcome.wallClockExceeded) {
+          await this.commitStepTransaction({
             runId,
+            groupId,
+            finish: { status: 'failed', endReason: 'wall_clock', elapsedActiveMs: getActiveMs() },
+          });
+          return;
+        }
+
+        if (sendOutcome.blocked) {
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            step: {
+              stepIndex: stepCount,
+              kind: 'tool_use',
+              toolUseId,
+              name,
+              input,
+              resultSummary: 'Audit service failed 3 times; run blocked',
+              isError: true,
+              errorCode: 'AUDIT_BLOCKED',
+              auditVerdict: null,
+              rawResponse,
+            },
+            checkpoint: currentCheckpoint(),
+            finish: { status: 'blocked', endReason: 'audit_blocked', elapsedActiveMs: getActiveMs() },
+          });
+          return;
+        }
+
+        const safeContent = clampToolResultContent(sendOutcome.content);
+        messagesHistory.push({
+          role: 'user',
+          content: [
+            sendOutcome.isError
+              ? { type: 'tool_result', tool_use_id: toolUseId, is_error: true, content: safeContent }
+              : { type: 'tool_result', tool_use_id: toolUseId, content: safeContent },
+          ],
+        });
+        await this.commitStepTransaction({
+          runId,
+          groupId,
+          step: {
             stepIndex: stepCount,
             kind: 'tool_use',
             toolUseId,
             name,
             input,
-            resultSummary: 'Audit service failed 3 times; run blocked',
-            isError: true,
-            errorCode: 'AUDIT_BLOCKED',
-            auditVerdict: null,
+            resultSummary: safeContent,
+            isError: sendOutcome.isError,
+            errorCode: sendOutcome.errorCode ?? null,
+            auditVerdict: sendOutcome.auditVerdict ?? null,
             rawResponse,
-          });
-          await this.saveRunCheckpoint({
-            id: runId,
-            messagesHistory,
-            stepCount,
-            consecutiveProtocolErrors,
-            elapsedActiveMs: getActiveMs(),
-            usedToolUseIds,
-            repeatedGetRecentCount,
-            lastGetRecentLimit,
-          });
-          await this.finishRun({
-            runId,
-            groupId,
-            status: 'blocked',
-            endReason: 'audit_blocked',
-            elapsedActiveMs: getActiveMs(),
-          });
-          return;
-        }
-
-        await this.recordStep({
-          runId,
-          stepIndex: stepCount,
-          kind: 'tool_use',
-          toolUseId,
-          name,
-          input,
-          resultSummary: sendOutcome.content,
-          isError: sendOutcome.isError,
-          errorCode: sendOutcome.errorCode ?? null,
-          auditVerdict: sendOutcome.auditVerdict ?? null,
-          rawResponse,
-        });
-        messagesHistory.push({
-          role: 'user',
-          content: [
-            sendOutcome.isError
-              ? { type: 'tool_result', tool_use_id: toolUseId, is_error: true, content: sendOutcome.content }
-              : { type: 'tool_result', tool_use_id: toolUseId, content: sendOutcome.content },
-          ],
-        });
-        await this.saveRunCheckpoint({
-          id: runId,
-          messagesHistory,
-          stepCount,
-          consecutiveProtocolErrors,
-          elapsedActiveMs: getActiveMs(),
-          usedToolUseIds,
-          repeatedGetRecentCount,
-          lastGetRecentLimit,
+          },
+          checkpoint: currentCheckpoint(),
         });
         continue;
       }
@@ -1087,31 +1186,25 @@ export class AgentService {
         const parsed = KickUserInputSchema.safeParse(input);
         if (!parsed.success) {
           const errContent = makeToolErrorJson('INVALID_INPUT', parsed.error.message);
-          await this.recordStep({
-            runId,
-            stepIndex: stepCount,
-            kind: 'tool_use',
-            toolUseId,
-            name,
-            input,
-            resultSummary: errContent,
-            isError: true,
-            errorCode: 'INVALID_INPUT',
-            rawResponse,
-          });
           messagesHistory.push({
             role: 'user',
             content: [{ type: 'tool_result', tool_use_id: toolUseId, is_error: true, content: errContent }],
           });
-          await this.saveRunCheckpoint({
-            id: runId,
-            messagesHistory,
-            stepCount,
-            consecutiveProtocolErrors,
-            elapsedActiveMs: getActiveMs(),
-            usedToolUseIds,
-            repeatedGetRecentCount,
-            lastGetRecentLimit,
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            step: {
+              stepIndex: stepCount,
+              kind: 'tool_use',
+              toolUseId,
+              name,
+              input,
+              resultSummary: errContent,
+              isError: true,
+              errorCode: 'INVALID_INPUT',
+              rawResponse,
+            },
+            checkpoint: currentCheckpoint(),
           });
           continue;
         }
@@ -1119,78 +1212,68 @@ export class AgentService {
         const kickOutcome = await this.executeKickUserTool({
           runId,
           groupId,
-          gatewayGroupId: grp.gateway_group_id,
-          autoKickEnabled: grp.auto_kick_enabled,
           toolUseId,
           platformUserId: parsed.data.platform_user_id,
           reason: parsed.data.reason,
-          getActiveMs,
+          getRemainingMs,
         });
 
-        if (kickOutcome.blocked) {
-          await this.recordStep({
+        if (kickOutcome.wallClockExceeded) {
+          await this.commitStepTransaction({
             runId,
+            groupId,
+            finish: { status: 'failed', endReason: 'wall_clock', elapsedActiveMs: getActiveMs() },
+          });
+          return;
+        }
+
+        if (kickOutcome.blocked) {
+          await this.commitStepTransaction({
+            runId,
+            groupId,
+            step: {
+              stepIndex: stepCount,
+              kind: 'tool_use',
+              toolUseId,
+              name,
+              input,
+              resultSummary: 'Audit service failed 3 times; run blocked',
+              isError: true,
+              errorCode: 'AUDIT_BLOCKED',
+              auditVerdict: null,
+              rawResponse,
+            },
+            checkpoint: currentCheckpoint(),
+            finish: { status: 'blocked', endReason: 'audit_blocked', elapsedActiveMs: getActiveMs() },
+          });
+          return;
+        }
+
+        const safeContent = clampToolResultContent(kickOutcome.content);
+        messagesHistory.push({
+          role: 'user',
+          content: [
+            kickOutcome.isError
+              ? { type: 'tool_result', tool_use_id: toolUseId, is_error: true, content: safeContent }
+              : { type: 'tool_result', tool_use_id: toolUseId, content: safeContent },
+          ],
+        });
+        await this.commitStepTransaction({
+          runId,
+          groupId,
+          step: {
             stepIndex: stepCount,
             kind: 'tool_use',
             toolUseId,
             name,
             input,
-            resultSummary: 'Audit service failed 3 times; run blocked',
-            isError: true,
-            errorCode: 'AUDIT_BLOCKED',
-            auditVerdict: null,
+            resultSummary: safeContent,
+            isError: kickOutcome.isError,
+            errorCode: kickOutcome.errorCode ?? null,
+            auditVerdict: kickOutcome.auditVerdict ?? null,
             rawResponse,
-          });
-          await this.saveRunCheckpoint({
-            id: runId,
-            messagesHistory,
-            stepCount,
-            consecutiveProtocolErrors,
-            elapsedActiveMs: getActiveMs(),
-            usedToolUseIds,
-            repeatedGetRecentCount,
-            lastGetRecentLimit,
-          });
-          await this.finishRun({
-            runId,
-            groupId,
-            status: 'blocked',
-            endReason: 'audit_blocked',
-            elapsedActiveMs: getActiveMs(),
-          });
-          return;
-        }
-
-        await this.recordStep({
-          runId,
-          stepIndex: stepCount,
-          kind: 'tool_use',
-          toolUseId,
-          name,
-          input,
-          resultSummary: kickOutcome.content,
-          isError: kickOutcome.isError,
-          errorCode: kickOutcome.errorCode ?? null,
-          auditVerdict: kickOutcome.auditVerdict ?? null,
-          rawResponse,
-        });
-        messagesHistory.push({
-          role: 'user',
-          content: [
-            kickOutcome.isError
-              ? { type: 'tool_result', tool_use_id: toolUseId, is_error: true, content: kickOutcome.content }
-              : { type: 'tool_result', tool_use_id: toolUseId, content: kickOutcome.content },
-          ],
-        });
-        await this.saveRunCheckpoint({
-          id: runId,
-          messagesHistory,
-          stepCount,
-          consecutiveProtocolErrors,
-          elapsedActiveMs: getActiveMs(),
-          usedToolUseIds,
-          repeatedGetRecentCount,
-          lastGetRecentLimit,
+          },
+          checkpoint: currentCheckpoint(),
         });
       }
     }
@@ -1199,6 +1282,7 @@ export class AgentService {
   private async callAgentTurn(
     runId: string,
     messages: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }>,
+    timeoutMs: number,
   ): Promise<
     | { kind: 'timeout' }
     | { kind: 'bad_json'; reason: string; rawResponse: string }
@@ -1211,8 +1295,9 @@ export class AgentService {
         rawResponse: string;
       }
   > {
+    if (timeoutMs <= 0) return { kind: 'timeout' };
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.turnTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     let rawBody = '';
     try {
       const res = await fetch(`${this.agentUrl}/agent/turn`, {
@@ -1235,7 +1320,6 @@ export class AgentService {
         };
       }
 
-      // Strictly parse JSON (markdown fences or leading/trailing prose will fail JSON.parse)
       let parsed: unknown;
       try {
         parsed = JSON.parse(rawBody);
@@ -1284,7 +1368,6 @@ export class AgentService {
         return { kind: 'end_turn', text: block.text, rawResponse: rawBody };
       }
 
-      // tool_use
       if (
         block.type !== 'tool_use' ||
         typeof block.id !== 'string' ||
@@ -1326,14 +1409,18 @@ export class AgentService {
   private async callAuditWithRetries(
     text: string,
     groupId: string,
-    getActiveMs: () => number,
-  ): Promise<{ ok: true; verdict: 'pass' | 'fail'; reason: string } | { ok: false }> {
+    getRemainingMs: () => number,
+  ): Promise<
+    | { ok: true; verdict: 'pass' | 'fail'; reason: string }
+    | { ok: false; wallClockExceeded?: boolean }
+  > {
     for (let attempt = 1; attempt <= 3; attempt += 1) {
-      if (getActiveMs() >= this.wallClockLimitMs) {
-        return { ok: false };
+      const rem = getRemainingMs();
+      if (rem <= 0) {
+        return { ok: false, wallClockExceeded: true };
       }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.auditTimeoutMs);
+      const timer = setTimeout(() => controller.abort(), Math.min(this.auditTimeoutMs, rem));
       try {
         const res = await fetch(`${this.agentUrl}/agent/audit`, {
           method: 'POST',
@@ -1342,6 +1429,9 @@ export class AgentService {
           signal: controller.signal,
         });
         const raw = await res.text();
+        if (getRemainingMs() <= 0) {
+          return { ok: false, wallClockExceeded: true };
+        }
         if (res.ok) {
           const parsed = JSON.parse(raw) as Record<string, unknown>;
           if (parsed && (parsed.verdict === 'pass' || parsed.verdict === 'fail')) {
@@ -1353,12 +1443,14 @@ export class AgentService {
           }
         }
       } catch {
-        // Retry up to 3 times
+        if (getRemainingMs() <= 0) {
+          return { ok: false, wallClockExceeded: true };
+        }
       } finally {
         clearTimeout(timer);
       }
       if (attempt < 3) {
-        await sleep(100);
+        await sleep(Math.min(100, getRemainingMs()));
       }
     }
     return { ok: false };
@@ -1368,25 +1460,67 @@ export class AgentService {
     groupId: string,
     limit: number,
     repeatWarning: boolean,
+    triggerMsgIds: string[] = [],
   ): Promise<string> {
-    const res = await this.pool.query<{
+    // F10: Exclude unsent/failed/cancelled outbound drafts from recent messages
+    type RecentRow = {
       msg_id: string | null;
       client_msg_id: string | null;
       sender_platform_user_id: string;
       is_own: boolean;
       text: string;
       sent_at: Date;
-    }>(
+    };
+    const res = await this.pool.query<RecentRow>(
       `SELECT msg_id, client_msg_id, sender_platform_user_id, is_own, text, sent_at
        FROM messages
        WHERE group_id = $1
+         AND (is_own = FALSE OR delivery_status IN ('accepted', 'sent'))
        ORDER BY sent_at DESC, id DESC
        LIMIT $2`,
       [groupId, limit],
     );
 
+    const rows: RecentRow[] = [...res.rows];
+    const triggerSet = new Set(triggerMsgIds);
+
+    // F15: Ensure backdated trigger messages for this run are included even if outside top-N by sent_at
+    if (triggerMsgIds.length > 0) {
+      const existingIds = new Set(rows.map((r) => r.msg_id).filter(Boolean));
+      const missingTriggers = triggerMsgIds.filter((id) => !existingIds.has(id));
+      if (missingTriggers.length > 0) {
+        const extraRes = await this.pool.query<RecentRow>(
+          `SELECT msg_id, client_msg_id, sender_platform_user_id, is_own, text, sent_at
+           FROM messages
+           WHERE group_id = $1 AND msg_id = ANY($2::text[])`,
+          [groupId, missingTriggers],
+        );
+        for (const extra of extraRes.rows) {
+          rows.push(extra);
+        }
+        // Keep total <= limit by dropping oldest non-trigger rows first
+        while (rows.length > limit) {
+          let dropIdx = -1;
+          for (let i = rows.length - 1; i >= 0; i -= 1) {
+            const candidate = rows[i];
+            if (!candidate?.msg_id || !triggerSet.has(candidate.msg_id)) {
+              dropIdx = i;
+              break;
+            }
+          }
+          if (dropIdx >= 0) {
+            rows.splice(dropIdx, 1);
+          } else {
+            rows.pop();
+          }
+        }
+      }
+    }
+
+    rows.sort((a, b) => a.sent_at.getTime() - b.sent_at.getTime());
+
     let truncated = false;
-    const messages = res.rows.reverse().map((r) => {
+    const messages = rows.map((r) => {
       let text = r.text;
       if (text.length > MAX_SINGLE_MSG_CHARS) {
         text = text.slice(0, MAX_SINGLE_MSG_CHARS);
@@ -1404,15 +1538,21 @@ export class AgentService {
     const buildPayload = (items: typeof messages, isTruncated: boolean) => {
       const obj: Record<string, unknown> = { messages: items, truncated: isTruncated };
       if (repeatWarning) {
-        obj.hint = 'You already fetched these exact recent messages repeatedly; proceed to reply or finish.';
+        obj.hint =
+          'You already fetched these exact recent messages repeatedly; proceed to reply or finish.';
       }
       return JSON.stringify(obj);
     };
 
-    // Enforce <= 8KB tool_result content
     let serialized = buildPayload(messages, truncated);
     while (Buffer.byteLength(serialized, 'utf8') > MAX_TOOL_RESULT_BYTES && messages.length > 0) {
-      messages.shift();
+      // Drop oldest non-trigger message first so trigger messages are preserved
+      const dropIdx = messages.findIndex((m) => !triggerSet.has(m.msgId));
+      if (dropIdx >= 0) {
+        messages.splice(dropIdx, 1);
+      } else {
+        messages.shift();
+      }
       truncated = true;
       serialized = buildPayload(messages, truncated);
     }
@@ -1422,20 +1562,20 @@ export class AgentService {
   private async executeSendMessageTool(params: {
     runId: string;
     groupId: string;
-    toolUseId: string;
     text: string;
     idempotencyKey: string;
-    getActiveMs: () => number;
+    getRemainingMs: () => number;
   }): Promise<{
     blocked?: boolean;
+    wallClockExceeded?: boolean;
     isError: boolean;
     errorCode?: string;
     auditVerdict?: string | null;
     content: string;
   }> {
-    const { runId, groupId, text, idempotencyKey, getActiveMs } = params;
+    const { runId, groupId, text, idempotencyKey, getRemainingMs } = params;
 
-    // 1. Idempotency check FIRST (A5 #7 & S5): no re-audit, no re-send
+    // 1. Idempotency check FIRST (A5 #7 & S5)
     const existingKey = await this.pool.query<{ client_msg_id: string }>(
       'SELECT client_msg_id FROM agent_idempotency_keys WHERE run_id = $1 AND idempotency_key = $2',
       [runId, idempotencyKey],
@@ -1446,12 +1586,14 @@ export class AgentService {
 
     if (existingKey.rows[0]) {
       clientMsgId = existingKey.rows[0].client_msg_id;
-      // Trigger quick reconciliation if still unknown
       await this.messageService.reconcileUnknownMessages().catch(() => {});
     } else {
       // 2. Audit before sending (A5 #4)
-      const audit = await this.callAuditWithRetries(text, groupId, getActiveMs);
+      const audit = await this.callAuditWithRetries(text, groupId, getRemainingMs);
       if (!audit.ok) {
+        if (audit.wallClockExceeded) {
+          return { wallClockExceeded: true, isError: true, content: '' };
+        }
         return { blocked: true, isError: true, errorCode: 'AUDIT_BLOCKED', content: '' };
       }
       auditVerdict = audit.verdict;
@@ -1464,7 +1606,11 @@ export class AgentService {
         };
       }
 
-      // 3. Pick an online service account in this group (A5 #5)
+      if (getRemainingMs() <= 0) {
+        return { wallClockExceeded: true, isError: true, content: '' };
+      }
+
+      // 3. Pick online member account (A5 #5)
       const accRes = await this.pool.query<{ account_id: string }>(
         `SELECT gm.account_id
          FROM group_members gm
@@ -1486,31 +1632,44 @@ export class AgentService {
         };
       }
 
-      // 4. Record idempotency key & enqueue send
+      // 4. F5: Atomically record idempotency key AND enqueue message in ONE transaction!
       clientMsgId = randomUUID();
-      await this.pool.query(
-        `INSERT INTO agent_idempotency_keys (run_id, idempotency_key, client_msg_id)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (run_id, idempotency_key) DO NOTHING`,
-        [runId, idempotencyKey, clientMsgId],
-      );
-
       try {
-        await this.messageService.enqueueSend({ groupId, accountId, text, clientMsgId });
+        const msgEv = await withTransaction(this.pool, async (client) => {
+          await client.query(
+            `INSERT INTO agent_idempotency_keys (run_id, idempotency_key, client_msg_id)
+             VALUES ($1, $2, $3)`,
+            [runId, idempotencyKey, clientMsgId],
+          );
+          const enq = await this.messageService.enqueueSendInTx(client, {
+            groupId,
+            accountId,
+            text,
+            clientMsgId,
+          });
+          return enq.ev;
+        });
+        this.eventBus.publish(msgEv);
+        this.messageService.triggerDispatch();
       } catch (err) {
-        const code = err instanceof Error && 'code' in err ? String((err as { code: string }).code) : 'SEND_FAILED';
+        const code =
+          err instanceof Error && 'code' in err ? String((err as { code: string }).code) : 'SEND_FAILED';
         const mapped = code === 'GROUP_UNREACHABLE' ? 'GROUP_UNREACHABLE' : 'SEND_FAILED';
         return {
           isError: true,
           errorCode: mapped,
           auditVerdict,
-          content: makeToolErrorJson(mapped, err instanceof Error ? err.message : 'Failed to enqueue message'),
+          content: makeToolErrorJson(
+            mapped,
+            err instanceof Error ? err.message : 'Failed to enqueue message',
+          ),
         };
       }
     }
 
-    // 5. Wait up to sendWaitMs (default 5s) for accepted / sent / failed
-    const deadline = Date.now() + this.sendWaitMs;
+    // 5. Wait up to min(sendWaitMs, remaining wall-clock) for accepted / sent / failed
+    const waitLimit = Math.min(this.sendWaitMs, getRemainingMs());
+    const deadline = Date.now() + waitLimit;
     while (Date.now() < deadline) {
       const msg = await this.messageService.getMessageByClientMsgId(clientMsgId);
       if (!msg) break;
@@ -1538,6 +1697,10 @@ export class AgentService {
       await sleep(50);
     }
 
+    if (getRemainingMs() <= 0) {
+      return { wallClockExceeded: true, isError: true, content: '' };
+    }
+
     return {
       isError: true,
       errorCode: 'SEND_TIMEOUT',
@@ -1553,41 +1716,35 @@ export class AgentService {
   private async executeKickUserTool(params: {
     runId: string;
     groupId: string;
-    gatewayGroupId: string;
-    autoKickEnabled: boolean;
     toolUseId: string;
     platformUserId: string;
     reason: string;
-    getActiveMs: () => number;
+    getRemainingMs: () => number;
   }): Promise<{
     blocked?: boolean;
+    wallClockExceeded?: boolean;
     isError: boolean;
     errorCode?: string;
     auditVerdict?: string | null;
     content: string;
   }> {
-    const {
-      runId,
-      groupId,
-      gatewayGroupId,
-      autoKickEnabled,
-      toolUseId,
-      platformUserId,
-      reason,
-      getActiveMs,
-    } = params;
+    const { runId, groupId, toolUseId, platformUserId, reason, getRemainingMs } = params;
 
-    // Crash-recovery idempotency check
+    // Fresh group policy & gatewayGroupId lookup (A5 #6)
+    const grp = await this.isGroupStillAgentActive(groupId);
+
+    // F5: Check prior completed or write-ahead pending kick execution
     const prior = await this.pool.query<{
+      status: 'pending' | 'completed';
       result_content: string;
       is_error: boolean;
       error_code: string | null;
       audit_verdict: string | null;
     }>(
-      'SELECT result_content, is_error, error_code, audit_verdict FROM agent_tool_executions WHERE run_id = $1 AND tool_use_id = $2',
+      'SELECT status, result_content, is_error, error_code, audit_verdict FROM agent_tool_executions WHERE run_id = $1 AND tool_use_id = $2',
       [runId, toolUseId],
     );
-    if (prior.rows[0]) {
+    if (prior.rows[0]?.status === 'completed') {
       return {
         isError: prior.rows[0].is_error,
         errorCode: prior.rows[0].error_code ?? undefined,
@@ -1596,8 +1753,31 @@ export class AgentService {
       };
     }
 
-    // Policy check (A5 #6)
-    if (!autoKickEnabled) {
+    if (prior.rows[0]?.status === 'pending' && grp.gatewayGroupId) {
+      // Recovering a crash during kick_user: verify with gateway member list BEFORE retrying!
+      try {
+        const members = await this.gateway.getGroupMembers(grp.gatewayGroupId);
+        const stillThere = members.some((m) => m.platformUserId === platformUserId);
+        if (!stillThere) {
+          const content = JSON.stringify({ kicked: true });
+          await this.pool.query(
+            `UPDATE agent_tool_executions
+             SET status = 'completed', result_content = $3, is_error = FALSE, error_code = NULL
+             WHERE run_id = $1 AND tool_use_id = $2`,
+            [runId, toolUseId, content],
+          );
+          await this.pool.query(
+            'DELETE FROM group_members WHERE group_id = $1 AND platform_user_id = $2',
+            [groupId, platformUserId],
+          );
+          return { isError: false, auditVerdict: 'pass', content };
+        }
+      } catch {
+        // Proceed with normal kick flow if verification failed
+      }
+    }
+
+    if (!grp.autoKickEnabled) {
       return {
         isError: true,
         errorCode: 'POLICY_DENIED',
@@ -1605,14 +1785,16 @@ export class AgentService {
       };
     }
 
-    // Audit (A5 #4)
     const auditText = JSON.stringify({
       action: 'kick',
       platform_user_id: platformUserId,
       reason,
     });
-    const audit = await this.callAuditWithRetries(auditText, groupId, getActiveMs);
+    const audit = await this.callAuditWithRetries(auditText, groupId, getRemainingMs);
     if (!audit.ok) {
+      if (audit.wallClockExceeded) {
+        return { wallClockExceeded: true, isError: true, content: '' };
+      }
       return { blocked: true, isError: true, errorCode: 'AUDIT_BLOCKED', content: '' };
     }
     if (audit.verdict === 'fail') {
@@ -1624,7 +1806,20 @@ export class AgentService {
       };
     }
 
-    // Pick online creator or admin (A5 #5)
+    // Re-check policy & wall clock after audit (A5 #6 & F10)
+    const grpAfterAudit = await this.isGroupStillAgentActive(groupId);
+    if (!grpAfterAudit.autoKickEnabled) {
+      return {
+        isError: true,
+        errorCode: 'POLICY_DENIED',
+        auditVerdict: 'pass',
+        content: makeToolErrorJson('POLICY_DENIED', 'autoKickEnabled was disabled before kick execution'),
+      };
+    }
+    if (getRemainingMs() <= 0) {
+      return { wallClockExceeded: true, isError: true, content: '' };
+    }
+
     const accRes = await this.pool.query<{ account_id: string }>(
       `SELECT gm.account_id
        FROM group_members gm
@@ -1647,9 +1842,17 @@ export class AgentService {
       };
     }
 
+    // F5: Write-ahead 'pending' intent BEFORE calling gateway.kickMember
+    await this.pool.query(
+      `INSERT INTO agent_tool_executions (run_id, tool_use_id, tool_name, status, result_content, is_error, audit_verdict)
+       VALUES ($1, $2, 'kick_user', 'pending', '{}', FALSE, 'pass')
+       ON CONFLICT (run_id, tool_use_id) DO NOTHING`,
+      [runId, toolUseId],
+    );
+
     let result: { isError: boolean; errorCode?: string; content: string };
     try {
-      await this.gateway.kickMember(gatewayGroupId, {
+      await this.gateway.kickMember(grpAfterAudit.gatewayGroupId, {
         byAccountId,
         targetPlatformUserId: platformUserId,
       });
@@ -1667,10 +1870,9 @@ export class AgentService {
             content: makeToolErrorJson(err.code, err.message),
           };
         } else if (err.code === 'NETWORK_TIMEOUT') {
-          // Gateway guarantees convergence within 2 seconds; check members list
-          await sleep(2100);
+          await sleep(Math.min(2100, getRemainingMs()));
           try {
-            const members = await this.gateway.getGroupMembers(gatewayGroupId);
+            const members = await this.gateway.getGroupMembers(grpAfterAudit.gatewayGroupId);
             const stillThere = members.some((m) => m.platformUserId === platformUserId);
             if (!stillThere) {
               await this.pool.query(
@@ -1709,9 +1911,12 @@ export class AgentService {
     }
 
     await this.pool.query(
-      `INSERT INTO agent_tool_executions (run_id, tool_use_id, tool_name, result_content, is_error, error_code, audit_verdict)
-       VALUES ($1, $2, 'kick_user', $3, $4, $5, 'pass')
-       ON CONFLICT (run_id, tool_use_id) DO NOTHING`,
+      `UPDATE agent_tool_executions
+       SET status = 'completed',
+           result_content = $3,
+           is_error = $4,
+           error_code = $5
+       WHERE run_id = $1 AND tool_use_id = $2`,
       [runId, toolUseId, result.content, result.isError, result.errorCode ?? null],
     );
 

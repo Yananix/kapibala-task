@@ -18,17 +18,41 @@ function messageKey(m: MessageDto): string {
   return m.msgId ? `m:${m.msgId}` : `c:${m.clientMsgId ?? m.sentAt}`;
 }
 
+const DELIVERY_RANK: Record<DeliveryStatus, number> = {
+  queued: 1,
+  accepted: 2,
+  unknown: 2,
+  sent: 3,
+  failed: 3,
+  cancelled: 3,
+};
+
 function mergeMessages(existing: MessageDto[], incoming: MessageDto[]): MessageDto[] {
   const byClient = new Map<string, MessageDto>();
   const byMsg = new Map<string, MessageDto>();
   const ordered: MessageDto[] = [];
 
-  for (const m of [...incoming, ...existing]) {
+  // F7: Iterate existing first, then incoming, and apply monotonic deliveryStatus progression
+  // so stale queued/accepted snapshots never overwrite newer sent/failed/cancelled states.
+  for (const m of [...existing, ...incoming]) {
     const existingByMsg = m.msgId ? byMsg.get(m.msgId) : undefined;
     const existingByClient = m.clientMsgId ? byClient.get(m.clientMsgId) : undefined;
     const prev = existingByMsg ?? existingByClient;
     if (prev) {
-      Object.assign(prev, m);
+      const prevRank = prev.deliveryStatus ? DELIVERY_RANK[prev.deliveryStatus] : 0;
+      const nextRank = m.deliveryStatus ? DELIVERY_RANK[m.deliveryStatus] : 0;
+      const keepPrevStatus = prevRank > nextRank;
+      const merged: MessageDto = {
+        ...prev,
+        ...m,
+        msgId: m.msgId ?? prev.msgId,
+        clientMsgId: m.clientMsgId ?? prev.clientMsgId,
+        deliveryStatus: keepPrevStatus ? prev.deliveryStatus : m.deliveryStatus,
+        failCode: keepPrevStatus ? prev.failCode : m.failCode,
+      };
+      Object.assign(prev, merged);
+      if (prev.msgId) byMsg.set(prev.msgId, prev);
+      if (prev.clientMsgId) byClient.set(prev.clientMsgId, prev);
     } else {
       const copy = { ...m };
       ordered.push(copy);

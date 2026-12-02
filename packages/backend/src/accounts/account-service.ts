@@ -128,84 +128,106 @@ export class AccountService {
     return [evChanged, evTerminal];
   }
 
-  async connectAccount(accountId: string): Promise<{ status: AccountStatus; platformUserId: string }> {
-    const pre = await this.pool.query<AccountRow>(
-      'SELECT id, status, platform_user_id, rate_limited_until FROM accounts WHERE id = $1',
-      [accountId],
-    );
-    const existing = pre.rows[0];
-    if (!existing) {
-      throw Errors.notFound('ACCOUNT_NOT_FOUND', `Account ${accountId} not found`);
-    }
-    if (existing.status !== 'idle' && existing.status !== 'disconnected') {
-      throw Errors.conflict(
-        'ILLEGAL_TRANSITION',
-        `Cannot connect account from status "${existing.status}"`,
-      );
-    }
-
-    let platformUserId: string;
+  /**
+   * F8: Serialize account lifecycle mutations (connect / transition) per account across
+   * concurrent requests and instances so CAS losers never execute gateway side effects.
+   */
+  private async withAccountLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+    const lockClient = await this.pool.connect();
+    const lockKey = `account:${accountId}`;
     try {
-      const gwRes = await this.gateway.connectAccount(accountId);
-      platformUserId = gwRes.platformUserId;
-    } catch (err) {
-      if (err instanceof GatewayError) {
-        if (err.code === 'ACCOUNT_SUSPENDED') {
-          await this.markTerminalFromExternal(accountId, 'suspended');
-          throw new AppError(409, 'ACCOUNT_SUSPENDED', 'Account has been suspended by gateway');
-        }
-        if (err.code === 'SESSION_EXPIRED') {
-          await this.markTerminalFromExternal(accountId, 'session_expired');
-          throw new AppError(409, 'SESSION_EXPIRED', 'Account session expired on gateway');
-        }
-        throw new AppError(err.status >= 500 ? 502 : err.status, err.code, err.message);
+      await lockClient.query('SELECT pg_advisory_lock(hashtext($1))', [lockKey]);
+      return await fn();
+    } finally {
+      try {
+        await lockClient.query('SELECT pg_advisory_unlock(hashtext($1))', [lockKey]);
+      } catch {
+        // Ignore unlock errors on broken connection
       }
-      throw err;
+      lockClient.release();
     }
+  }
 
-    const events = await withTransaction(this.pool, async (client) => {
-      const locked = await client.query<AccountRow>(
-        'SELECT id, status, platform_user_id, rate_limited_until FROM accounts WHERE id = $1 FOR UPDATE',
+  async connectAccount(accountId: string): Promise<{ status: AccountStatus; platformUserId: string }> {
+    return this.withAccountLock(accountId, async () => {
+      const pre = await this.pool.query<AccountRow>(
+        'SELECT id, status, platform_user_id, rate_limited_until FROM accounts WHERE id = $1',
         [accountId],
       );
-      const row = locked.rows[0];
-      if (!row) {
+      const existing = pre.rows[0];
+      if (!existing) {
         throw Errors.notFound('ACCOUNT_NOT_FOUND', `Account ${accountId} not found`);
       }
-      if (row.status !== existing.status) {
-        throw Errors.conflict(
-          'CAS_CONFLICT',
-          `Account status changed concurrently from "${existing.status}" to "${row.status}"`,
-        );
-      }
-      if (!isAllowedAccountTransition(row.status, 'online')) {
+      if (existing.status !== 'idle' && existing.status !== 'disconnected') {
         throw Errors.conflict(
           'ILLEGAL_TRANSITION',
-          `Transition from "${row.status}" to "online" is not allowed`,
+          `Cannot connect account from status "${existing.status}"`,
         );
       }
 
-      await client.query(
-        `UPDATE accounts
-         SET status = 'online',
-             platform_user_id = $2,
-             rate_limited_until = NULL,
-             version = version + 1,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [accountId, platformUserId],
-      );
+      let platformUserId: string;
+      try {
+        const gwRes = await this.gateway.connectAccount(accountId);
+        platformUserId = gwRes.platformUserId;
+      } catch (err) {
+        if (err instanceof GatewayError) {
+          if (err.code === 'ACCOUNT_SUSPENDED') {
+            await this.markTerminalFromExternal(accountId, 'suspended');
+            throw new AppError(409, 'ACCOUNT_SUSPENDED', 'Account has been suspended by gateway');
+          }
+          if (err.code === 'SESSION_EXPIRED') {
+            await this.markTerminalFromExternal(accountId, 'session_expired');
+            throw new AppError(409, 'SESSION_EXPIRED', 'Account session expired on gateway');
+          }
+          throw new AppError(err.status >= 500 ? 502 : err.status, err.code, err.message);
+        }
+        throw err;
+      }
 
-      const ev = await recordEvent(client, 'account_status_changed', {
-        accountId,
-        from: row.status,
-        to: 'online',
+      const events = await withTransaction(this.pool, async (client) => {
+        const locked = await client.query<AccountRow>(
+          'SELECT id, status, platform_user_id, rate_limited_until FROM accounts WHERE id = $1 FOR UPDATE',
+          [accountId],
+        );
+        const row = locked.rows[0];
+        if (!row) {
+          throw Errors.notFound('ACCOUNT_NOT_FOUND', `Account ${accountId} not found`);
+        }
+        if (row.status !== existing.status) {
+          throw Errors.conflict(
+            'CAS_CONFLICT',
+            `Account status changed concurrently from "${existing.status}" to "${row.status}"`,
+          );
+        }
+        if (!isAllowedAccountTransition(row.status, 'online')) {
+          throw Errors.conflict(
+            'ILLEGAL_TRANSITION',
+            `Transition from "${row.status}" to "online" is not allowed`,
+          );
+        }
+
+        await client.query(
+          `UPDATE accounts
+           SET status = 'online',
+               platform_user_id = $2,
+               rate_limited_until = NULL,
+               version = version + 1,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [accountId, platformUserId],
+        );
+
+        const ev = await recordEvent(client, 'account_status_changed', {
+          accountId,
+          from: row.status,
+          to: 'online',
+        });
+        return [ev];
       });
-      return [ev];
-    });
 
-    this.eventBus.publish(events);
-    return { status: 'online', platformUserId };
+      this.eventBus.publish(events);
+      return { status: 'online', platformUserId };
+    });
   }
 
   async transitionAccount(
@@ -214,93 +236,141 @@ export class AccountService {
   ): Promise<{ status: AccountStatus }> {
     const { to, expectedFrom } = params;
 
-    // 1. Account exists check (404)
-    const pre = await this.pool.query<AccountRow>(
-      'SELECT id, status, platform_user_id, rate_limited_until FROM accounts WHERE id = $1',
-      [accountId],
-    );
-    const existing = pre.rows[0];
-    if (!existing) {
-      throw Errors.notFound('ACCOUNT_NOT_FOUND', `Account ${accountId} not found`);
-    }
-
-    // 2. Transition matrix check (409 ILLEGAL_TRANSITION)
-    if (!isAllowedAccountTransition(expectedFrom, to)) {
-      throw Errors.conflict(
-        'ILLEGAL_TRANSITION',
-        `Transition from "${expectedFrom}" to "${to}" is not allowed`,
-      );
-    }
-
-    // 3. Fast-fail CAS check before calling external gateway
-    if (existing.status !== expectedFrom) {
-      throw Errors.conflict(
-        'CAS_CONFLICT',
-        `Expected account status "${expectedFrom}", but current status is "${existing.status}"`,
-      );
-    }
-
-    // 4. Call gateway disconnect when transitioning to disconnected or idle
-    if (to === 'disconnected' || to === 'idle') {
-      try {
-        await this.gateway.disconnectAccount(accountId);
-      } catch (err) {
-        if (err instanceof GatewayError) {
-          if (err.code === 'ACCOUNT_SUSPENDED') {
-            await this.markTerminalFromExternal(accountId, 'suspended');
-            throw Errors.conflict('CAS_CONFLICT', 'Account became suspended on gateway');
-          }
-          if (err.code === 'SESSION_EXPIRED') {
-            await this.markTerminalFromExternal(accountId, 'session_expired');
-            throw Errors.conflict('CAS_CONFLICT', 'Account session expired on gateway');
-          }
-          throw new AppError(err.status >= 500 ? 502 : err.status, err.code, err.message);
-        }
-        throw err;
-      }
-    }
-
-    // 5. Atomic CAS update + cascade inside DB transaction
-    const events = await withTransaction(this.pool, async (client) => {
-      const locked = await client.query<AccountRow>(
-        'SELECT id, status, platform_user_id, rate_limited_until FROM accounts WHERE id = $1 FOR UPDATE',
+    return this.withAccountLock(accountId, async () => {
+      // 1. Account exists check (404)
+      const pre = await this.pool.query<AccountRow>(
+        'SELECT id, status, platform_user_id, rate_limited_until FROM accounts WHERE id = $1',
         [accountId],
       );
-      const row = locked.rows[0];
-      if (!row) {
+      const existing = pre.rows[0];
+      if (!existing) {
         throw Errors.notFound('ACCOUNT_NOT_FOUND', `Account ${accountId} not found`);
       }
-      if (row.status !== expectedFrom) {
+
+      // 2. Transition matrix check (409 ILLEGAL_TRANSITION)
+      if (!isAllowedAccountTransition(expectedFrom, to)) {
         throw Errors.conflict(
-          'CAS_CONFLICT',
-          `Expected account status "${expectedFrom}", but current status is "${row.status}"`,
+          'ILLEGAL_TRANSITION',
+          `Transition from "${expectedFrom}" to "${to}" is not allowed`,
         );
       }
 
-      if (isTerminalAccountStatus(to)) {
-        return this.applyTerminalCascadeInTx(client, accountId, row.status, to);
+      // 3. Serialized CAS check BEFORE calling external gateway (F8: CAS losers never touch gateway)
+      if (existing.status !== expectedFrom) {
+        throw Errors.conflict(
+          'CAS_CONFLICT',
+          `Expected account status "${expectedFrom}", but current status is "${existing.status}"`,
+        );
       }
 
-      await client.query(
-        `UPDATE accounts
-         SET status = $2,
-             rate_limited_until = CASE WHEN $2 = 'rate_limited' THEN rate_limited_until ELSE NULL END,
-             version = version + 1,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [accountId, to],
-      );
+      // 4. Sync external gateway state for connect / disconnect transitions
+      let connectedPlatformUserId: string | null = null;
+      if (to === 'online' && (expectedFrom === 'idle' || expectedFrom === 'disconnected')) {
+        try {
+          const gwRes = await this.gateway.connectAccount(accountId);
+          connectedPlatformUserId = gwRes.platformUserId;
+        } catch (err) {
+          if (err instanceof GatewayError) {
+            if (err.code === 'ACCOUNT_SUSPENDED') {
+              await this.markTerminalFromExternal(accountId, 'suspended');
+              throw Errors.conflict('CAS_CONFLICT', 'Account became suspended on gateway');
+            }
+            if (err.code === 'SESSION_EXPIRED') {
+              await this.markTerminalFromExternal(accountId, 'session_expired');
+              throw Errors.conflict('CAS_CONFLICT', 'Account session expired on gateway');
+            }
+            throw new AppError(err.status >= 500 ? 502 : err.status, err.code, err.message);
+          }
+          throw err;
+        }
+      } else if (to === 'disconnected' || to === 'idle') {
+        try {
+          await this.gateway.disconnectAccount(accountId);
+        } catch (err) {
+          if (err instanceof GatewayError) {
+            if (err.code === 'ACCOUNT_SUSPENDED') {
+              await this.markTerminalFromExternal(accountId, 'suspended');
+              throw Errors.conflict('CAS_CONFLICT', 'Account became suspended on gateway');
+            }
+            if (err.code === 'SESSION_EXPIRED') {
+              await this.markTerminalFromExternal(accountId, 'session_expired');
+              throw Errors.conflict('CAS_CONFLICT', 'Account session expired on gateway');
+            }
+            throw new AppError(err.status >= 500 ? 502 : err.status, err.code, err.message);
+          }
+          throw err;
+        }
+      }
 
-      const ev = await recordEvent(client, 'account_status_changed', {
-        accountId,
-        from: row.status,
-        to,
+      // 5. Atomic CAS update + cascade inside DB transaction
+      const events = await withTransaction(this.pool, async (client) => {
+        const locked = await client.query<AccountRow>(
+          'SELECT id, status, platform_user_id, rate_limited_until FROM accounts WHERE id = $1 FOR UPDATE',
+          [accountId],
+        );
+        const row = locked.rows[0];
+        if (!row) {
+          throw Errors.notFound('ACCOUNT_NOT_FOUND', `Account ${accountId} not found`);
+        }
+        if (row.status !== expectedFrom) {
+          throw Errors.conflict(
+            'CAS_CONFLICT',
+            `Expected account status "${expectedFrom}", but current status is "${row.status}"`,
+          );
+        }
+
+        if (isTerminalAccountStatus(to)) {
+          return this.applyTerminalCascadeInTx(client, accountId, row.status, to);
+        }
+
+        await client.query(
+          `UPDATE accounts
+           SET status = $2,
+               platform_user_id = COALESCE($3, platform_user_id),
+               rate_limited_until = CASE
+                 WHEN $2 = 'rate_limited' THEN COALESCE(rate_limited_until, NOW() + INTERVAL '5 seconds')
+                 ELSE NULL
+               END,
+               version = version + 1,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [accountId, to, connectedPlatformUserId],
+        );
+
+        const ev = await recordEvent(client, 'account_status_changed', {
+          accountId,
+          from: row.status,
+          to,
+        });
+        return [ev];
       });
-      return [ev];
-    });
 
-    this.eventBus.publish(events);
-    return { status: to };
+      this.eventBus.publish(events);
+      return { status: to };
+    });
+  }
+
+  /**
+   * Transactional version of markTerminalFromExternal so SSE consumption can commit
+   * processed_gateway_events and terminal cascade atomically in a single DB transaction (F2).
+   */
+  async markTerminalFromExternalInTx(
+    client: pg.PoolClient,
+    accountId: string,
+    terminalStatus: TerminalAccountStatus,
+  ): Promise<WsEventFrame[]> {
+    const locked = await client.query<AccountRow>(
+      'SELECT id, status, platform_user_id, rate_limited_until FROM accounts WHERE id = $1 FOR UPDATE',
+      [accountId],
+    );
+    const row = locked.rows[0];
+    if (!row) {
+      return [];
+    }
+    if (row.status === terminalStatus || isTerminalAccountStatus(row.status)) {
+      return [];
+    }
+    return this.applyTerminalCascadeInTx(client, accountId, row.status, terminalStatus);
   }
 
   /**
@@ -312,19 +382,7 @@ export class AccountService {
     terminalStatus: TerminalAccountStatus,
   ): Promise<boolean> {
     const events = await withTransaction(this.pool, async (client) => {
-      const locked = await client.query<AccountRow>(
-        'SELECT id, status, platform_user_id, rate_limited_until FROM accounts WHERE id = $1 FOR UPDATE',
-        [accountId],
-      );
-      const row = locked.rows[0];
-      if (!row) {
-        return [] as WsEventFrame[];
-      }
-      if (row.status === terminalStatus || isTerminalAccountStatus(row.status)) {
-        // Silently ignore duplicate terminal transitions
-        return [] as WsEventFrame[];
-      }
-      return this.applyTerminalCascadeInTx(client, accountId, row.status, terminalStatus);
+      return this.markTerminalFromExternalInTx(client, accountId, terminalStatus);
     });
 
     if (events.length > 0) {

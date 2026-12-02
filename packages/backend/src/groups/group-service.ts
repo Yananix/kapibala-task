@@ -43,6 +43,15 @@ interface GroupRow {
   auto_kick_enabled: boolean;
 }
 
+interface CreateGroupJobState {
+  groupId?: string;
+  gatewayGroupId?: string;
+  inviteLink?: string;
+  readyAfterMs?: number;
+  joinedAccountIds?: string[];
+  promoted?: boolean;
+}
+
 function sleep(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -53,6 +62,7 @@ export class GroupService {
   private readonly gateway: GatewayClient;
   private readonly sseConsumer: GatewaySseConsumer;
   private readonly joinTimeoutMs: number;
+  private readonly instanceId = `inst_${randomUUID()}`;
   private readonly activeJobPromises = new Set<Promise<void>>();
   private activeAgentRunLookup?: (groupId: string) => Promise<string | null>;
 
@@ -83,21 +93,86 @@ export class GroupService {
     });
   }
 
+  /**
+   * F3: Reclaims and resumes any `running` create_group or leave_all jobs after restart.
+   */
+  async resumeRunningJobs(): Promise<void> {
+    const res = await this.pool.query<{
+      id: string;
+      type: 'create_group' | 'leave_all';
+      payload: Record<string, unknown>;
+      state: CreateGroupJobState;
+      group_id: string | null;
+    }>(
+      `UPDATE jobs
+       SET lease_owner = $1,
+           lease_until = NOW() + INTERVAL '30 seconds',
+           updated_at = NOW()
+       WHERE status = 'running'
+         AND (lease_until IS NULL OR lease_until <= NOW() OR lease_owner = $1)
+       RETURNING id, type, payload, state, group_id`,
+      [this.instanceId],
+    );
+
+    for (const row of res.rows) {
+      if (row.type === 'create_group') {
+        const creatorAccountId = String(row.payload.creatorAccountId ?? '');
+        const memberAccountIds = Array.isArray(row.payload.memberAccountIds)
+          ? (row.payload.memberAccountIds as string[])
+          : [];
+        const allIds = [creatorAccountId, ...memberAccountIds].filter(Boolean);
+        const accRes = await this.pool.query<{
+          id: string;
+          status: string;
+          platform_user_id: string | null;
+        }>('SELECT id, status, platform_user_id FROM accounts WHERE id = ANY($1::text[])', [allIds]);
+        const accMap = new Map(accRes.rows.map((r) => [r.id, r]));
+
+        const task = this.executeCreateGroupJob(
+          row.id,
+          creatorAccountId,
+          memberAccountIds,
+          accMap,
+          row.state ?? {},
+        );
+        this.trackJob(task);
+      } else if (row.type === 'leave_all') {
+        const gid = row.group_id ?? String(row.payload.groupId ?? '');
+        const groupRes = await this.pool.query<GroupRow>(
+          `SELECT id, gateway_group_id, status, creator_account_id, agent_enabled, auto_kick_enabled
+           FROM groups WHERE id = $1`,
+          [gid],
+        );
+        if (groupRes.rows[0]) {
+          const task = this.executeLeaveAllJob(row.id, groupRes.rows[0]);
+          this.trackJob(task);
+        } else {
+          await this.pool.query(
+            `UPDATE jobs SET status = 'failed', errors = $2::jsonb, lease_owner = NULL, lease_until = NULL, updated_at = NOW() WHERE id = $1`,
+            [row.id, JSON.stringify([{ step: 'leave', code: 'GROUP_NOT_FOUND' }])],
+          );
+        }
+      }
+    }
+  }
+
   private async hydrateGroup(row: GroupRow): Promise<GroupDto> {
     const [membersRes, seqRes, activeAgentRunId] = await Promise.all([
-      this.pool.query<{
-        account_id: string | null;
-        platform_user_id: string;
-        role: GroupMemberRole;
-      }>(
-        `SELECT account_id, platform_user_id, role
-         FROM group_members
-         WHERE group_id = $1
-         ORDER BY
-           CASE role WHEN 'creator' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
-           platform_user_id ASC`,
-        [row.id],
-      ),
+      row.status === 'left'
+        ? Promise.resolve({ rows: [] as Array<{ account_id: string | null; platform_user_id: string; role: GroupMemberRole }> })
+        : this.pool.query<{
+            account_id: string | null;
+            platform_user_id: string;
+            role: GroupMemberRole;
+          }>(
+            `SELECT account_id, platform_user_id, role
+             FROM group_members
+             WHERE group_id = $1
+             ORDER BY
+               CASE role WHEN 'creator' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
+               platform_user_id ASC`,
+            [row.id],
+          ),
       this.pool.query<{ id: string }>(
         `SELECT id FROM sequence_runs WHERE group_id = $1 AND status = 'running' LIMIT 1`,
         [row.id],
@@ -220,15 +295,27 @@ export class GroupService {
 
     const jobId = `job_${randomUUID()}`;
     await this.pool.query(
-      `INSERT INTO jobs (id, type, status, payload, errors)
-       VALUES ($1, 'create_group', 'running', $2::jsonb, '[]'::jsonb)`,
-      [jobId, JSON.stringify({ creatorAccountId, memberAccountIds: uniqueMembers })],
+      `INSERT INTO jobs (id, type, status, payload, state, errors, lease_owner, lease_until)
+       VALUES ($1, 'create_group', 'running', $2::jsonb, '{}'::jsonb, '[]'::jsonb, $3, NOW() + INTERVAL '30 seconds')`,
+      [jobId, JSON.stringify({ creatorAccountId, memberAccountIds: uniqueMembers }), this.instanceId],
     );
 
-    const task = this.executeCreateGroupJob(jobId, creatorAccountId, uniqueMembers, accMap);
+    const task = this.executeCreateGroupJob(jobId, creatorAccountId, uniqueMembers, accMap, {});
     this.trackJob(task);
 
     return { jobId };
+  }
+
+  private async saveJobState(jobId: string, state: CreateGroupJobState, groupId?: string | null): Promise<void> {
+    await this.pool.query(
+      `UPDATE jobs
+       SET state = $2::jsonb,
+           group_id = COALESCE($3, group_id),
+           lease_until = NOW() + INTERVAL '30 seconds',
+           updated_at = NOW()
+       WHERE id = $1`,
+      [jobId, JSON.stringify(state), groupId ?? null],
+    );
   }
 
   private async waitForMemberJoined(
@@ -236,7 +323,6 @@ export class GroupService {
     gatewayGroupId: string,
     platformUserId: string,
   ): Promise<boolean> {
-    // Check if already in group_members
     const existing = await this.pool.query(
       'SELECT 1 FROM group_members WHERE group_id = $1 AND platform_user_id = $2',
       [groupId, platformUserId],
@@ -285,79 +371,105 @@ export class GroupService {
     creatorAccountId: string,
     memberAccountIds: string[],
     accMap: Map<string, { id: string; status: string; platform_user_id: string | null }>,
+    initialState: CreateGroupJobState,
   ): Promise<void> {
     const errors: JobErrorItem[] = [];
-    let groupId: string | null = null;
-    let gatewayGroupId: string | null = null;
+    const state: CreateGroupJobState = {
+      ...initialState,
+      joinedAccountIds: [...(initialState.joinedAccountIds ?? [])],
+    };
 
     const finishJob = async () => {
       const status: JobStatus = errors.length > 0 ? 'failed' : 'finished';
       await this.pool.query(
         `UPDATE jobs
-         SET status = $2, errors = $3::jsonb, group_id = COALESCE($4, group_id), updated_at = NOW()
+         SET status = $2,
+             errors = $3::jsonb,
+             state = $4::jsonb,
+             group_id = COALESCE($5, group_id),
+             lease_owner = NULL,
+             lease_until = NULL,
+             updated_at = NOW()
          WHERE id = $1`,
-        [jobId, status, JSON.stringify(errors), groupId],
+        [jobId, status, JSON.stringify(errors), JSON.stringify(state), state.groupId ?? null],
       );
     };
 
     try {
-      // Step 1: Create group on gateway
-      try {
-        const created = await this.gateway.createGroup(creatorAccountId);
-        gatewayGroupId = created.groupId;
-        groupId = `grp_${randomUUID()}`;
-        const creatorPlatformId = accMap.get(creatorAccountId)!.platform_user_id!;
+      // Step 1: Create group on gateway (skip if resumed after create already persisted)
+      if (!state.groupId || !state.gatewayGroupId) {
+        try {
+          const created = await this.gateway.createGroup(creatorAccountId);
+          state.gatewayGroupId = created.groupId;
+          state.groupId = `grp_${randomUUID()}`;
+          const creatorPlatformId = accMap.get(creatorAccountId)?.platform_user_id;
+          if (!creatorPlatformId) {
+            throw new Error('Creator platform_user_id missing');
+          }
 
-        await this.pool.query(
-          `INSERT INTO groups (id, gateway_group_id, status, creator_account_id, agent_enabled, auto_kick_enabled)
-           VALUES ($1, $2, 'active', $3, FALSE, FALSE)`,
-          [groupId, gatewayGroupId, creatorAccountId],
-        );
-        await this.pool.query(
-          `INSERT INTO group_members (group_id, platform_user_id, account_id, role)
-           VALUES ($1, $2, $3, 'creator')
-           ON CONFLICT (group_id, platform_user_id) DO NOTHING`,
-          [groupId, creatorPlatformId, creatorAccountId],
-        );
-        await this.pool.query(
-          'UPDATE jobs SET group_id = $2, updated_at = NOW() WHERE id = $1',
-          [jobId, groupId],
-        );
-      } catch (err) {
-        const code = err instanceof GatewayError ? err.code : 'CREATE_FAILED';
-        errors.push({ step: 'create', code });
-        await finishJob();
-        return;
-      }
-
-      // Step 2: Request invite link
-      let inviteLink: string;
-      let readyAfterMs: number;
-      try {
-        const inv = await this.gateway.createInvite(gatewayGroupId);
-        inviteLink = inv.inviteLink;
-        readyAfterMs = inv.readyAfterMs;
-        if (readyAfterMs > 0) {
-          await sleep(readyAfterMs);
+          await this.pool.query(
+            `INSERT INTO groups (id, gateway_group_id, status, creator_account_id, agent_enabled, auto_kick_enabled)
+             VALUES ($1, $2, 'active', $3, FALSE, FALSE)`,
+            [state.groupId, state.gatewayGroupId, creatorAccountId],
+          );
+          await this.pool.query(
+            `INSERT INTO group_members (group_id, platform_user_id, account_id, role)
+             VALUES ($1, $2, $3, 'creator')
+             ON CONFLICT (group_id, platform_user_id) DO NOTHING`,
+            [state.groupId, creatorPlatformId, creatorAccountId],
+          );
+          await this.saveJobState(jobId, state, state.groupId);
+        } catch (err) {
+          const code = err instanceof GatewayError ? err.code : 'CREATE_FAILED';
+          errors.push({ step: 'create', code });
+          await finishJob();
+          return;
         }
-      } catch (err) {
-        const code = err instanceof GatewayError ? err.code : 'INVITE_FAILED';
-        errors.push({ step: 'invite', code });
-        await finishJob();
-        return;
       }
 
-      // Step 3: Join all members
-      const joinedAccountIds = new Set<string>();
+      const groupId = state.groupId!;
+      const gatewayGroupId = state.gatewayGroupId!;
+
+      // Step 2: Request invite link (if not already persisted in state)
+      if (!state.inviteLink) {
+        try {
+          const inv = await this.gateway.createInvite(gatewayGroupId);
+          state.inviteLink = inv.inviteLink;
+          state.readyAfterMs = inv.readyAfterMs;
+          await this.saveJobState(jobId, state, groupId);
+          if (inv.readyAfterMs > 0) {
+            await sleep(inv.readyAfterMs);
+          }
+        } catch (err) {
+          const code = err instanceof GatewayError ? err.code : 'INVITE_FAILED';
+          errors.push({ step: 'invite', code });
+          await finishJob();
+          return;
+        }
+      }
+
+      // Step 3: Join all members (skip already-joined on resume)
+      const joinedAccountIds = new Set<string>(state.joinedAccountIds ?? []);
       for (const memberId of memberAccountIds) {
-        const memberPlatformId = accMap.get(memberId)!.platform_user_id!;
+        if (joinedAccountIds.has(memberId)) {
+          continue;
+        }
+        const memberPlatformId = accMap.get(memberId)?.platform_user_id;
+        if (!memberPlatformId) {
+          errors.push({ step: `join:${memberId}`, code: 'ACCOUNT_NOT_ONLINE' });
+          continue;
+        }
+
         let expiredRetried = false;
         let notReadyRetries = 0;
         let joinedOk = false;
 
         while (true) {
           try {
-            await this.gateway.joinGroup(gatewayGroupId, { accountId: memberId, inviteLink });
+            await this.gateway.joinGroup(gatewayGroupId, {
+              accountId: memberId,
+              inviteLink: state.inviteLink!,
+            });
             const arrived = await this.waitForMemberJoined(
               groupId,
               gatewayGroupId,
@@ -372,7 +484,6 @@ export class GroupService {
           } catch (err) {
             if (err instanceof GatewayError) {
               if (err.code === 'ALREADY_MEMBER') {
-                // B2: ALREADY_MEMBER -> treat as success and ensure DB has member
                 await this.pool.query(
                   `INSERT INTO group_members (group_id, platform_user_id, account_id, role)
                    VALUES ($1, $2, $3, 'member')
@@ -384,17 +495,18 @@ export class GroupService {
               }
               if (err.code === 'INVITE_NOT_READY' && notReadyRetries < 3) {
                 notReadyRetries += 1;
-                await sleep(Math.max(readyAfterMs, 100));
+                await sleep(Math.max(state.readyAfterMs ?? 0, 100));
                 continue;
               }
               if (err.code === 'INVITE_EXPIRED' && !expiredRetried) {
                 expiredRetried = true;
                 try {
                   const fresh = await this.gateway.createInvite(gatewayGroupId);
-                  inviteLink = fresh.inviteLink;
-                  readyAfterMs = fresh.readyAfterMs;
-                  if (readyAfterMs > 0) {
-                    await sleep(readyAfterMs);
+                  state.inviteLink = fresh.inviteLink;
+                  state.readyAfterMs = fresh.readyAfterMs;
+                  await this.saveJobState(jobId, state, groupId);
+                  if (fresh.readyAfterMs > 0) {
+                    await sleep(fresh.readyAfterMs);
                   }
                   continue;
                 } catch (invErr) {
@@ -413,12 +525,14 @@ export class GroupService {
 
         if (joinedOk) {
           joinedAccountIds.add(memberId);
+          state.joinedAccountIds = Array.from(joinedAccountIds);
+          await this.saveJobState(jobId, state, groupId);
         }
       }
 
       // Step 4: Promote memberAccountIds[0] to admin (at most 2 calls total per A2)
       const adminCandidateId = memberAccountIds[0];
-      if (joinedAccountIds.has(adminCandidateId)) {
+      if (!state.promoted && joinedAccountIds.has(adminCandidateId)) {
         let promoteCalls = 0;
         let promoted = false;
         while (promoteCalls < 2) {
@@ -442,12 +556,14 @@ export class GroupService {
         }
 
         if (promoted) {
+          state.promoted = true;
           await this.pool.query(
             `UPDATE group_members
              SET role = 'admin'
              WHERE group_id = $1 AND account_id = $2`,
             [groupId, adminCandidateId],
           );
+          await this.saveJobState(jobId, state, groupId);
         }
       }
 
@@ -471,11 +587,23 @@ export class GroupService {
     }
 
     const jobId = `job_${randomUUID()}`;
-    await this.pool.query(
-      `INSERT INTO jobs (id, type, status, payload, errors, group_id)
-       VALUES ($1, 'leave_all', 'running', $2::jsonb, '[]'::jsonb, $3)`,
-      [jobId, JSON.stringify({ groupId }), groupId],
-    );
+    try {
+      await this.pool.query(
+        `INSERT INTO jobs (id, type, status, payload, state, errors, group_id, lease_owner, lease_until)
+         VALUES ($1, 'leave_all', 'running', $2::jsonb, '{}'::jsonb, '[]'::jsonb, $3, $4, NOW() + INTERVAL '30 seconds')`,
+        [jobId, JSON.stringify({ groupId }), groupId, this.instanceId],
+      );
+    } catch (err) {
+      // F11: Group-level mutual exclusion on concurrent leave-all jobs
+      const pgCode = (err as { code?: string })?.code;
+      if (pgCode === '23505') {
+        throw Errors.conflict(
+          'LEAVE_ALREADY_RUNNING',
+          `A leave-all job is already running for group ${groupId}`,
+        );
+      }
+      throw err;
+    }
 
     const task = this.executeLeaveAllJob(jobId, group);
     this.trackJob(task);
@@ -483,25 +611,50 @@ export class GroupService {
     return { jobId };
   }
 
-  private async reconcileMembersWithGateway(groupId: string, gatewayGroupId: string): Promise<void> {
-    try {
-      const gwMembers = await this.gateway.getGroupMembers(gatewayGroupId);
-      const gwSet = new Set(gwMembers.map((m) => m.platformUserId));
-      const dbMembers = await this.pool.query<{ platform_user_id: string }>(
-        'SELECT platform_user_id FROM group_members WHERE group_id = $1',
-        [groupId],
-      );
-      for (const row of dbMembers.rows) {
-        if (!gwSet.has(row.platform_user_id)) {
-          await this.pool.query(
-            'DELETE FROM group_members WHERE group_id = $1 AND platform_user_id = $2',
-            [groupId, row.platform_user_id],
-          );
-        }
+  /**
+   * F11: Strict bidirectional reconciliation between gateway members and DB `group_members`.
+   * Throws if gateway cannot be queried (e.g., 503) so the job cannot falsely succeed.
+   */
+  private async reconcileMembersWithGateway(
+    groupId: string,
+    gatewayGroupId: string,
+  ): Promise<Array<{ platformUserId: string }>> {
+    const gwMembers = await this.gateway.getGroupMembers(gatewayGroupId);
+    const gwSet = new Set(gwMembers.map((m) => m.platformUserId));
+
+    const dbMembers = await this.pool.query<{ platform_user_id: string }>(
+      'SELECT platform_user_id FROM group_members WHERE group_id = $1',
+      [groupId],
+    );
+    const dbSet = new Set(dbMembers.rows.map((r) => r.platform_user_id));
+
+    // Delete DB members no longer in gateway
+    for (const platformUserId of dbSet) {
+      if (!gwSet.has(platformUserId)) {
+        await this.pool.query(
+          'DELETE FROM group_members WHERE group_id = $1 AND platform_user_id = $2',
+          [groupId, platformUserId],
+        );
       }
-    } catch {
-      // Best-effort sync if gateway is temporarily unreachable
     }
+
+    // Insert gateway members missing from DB
+    for (const platformUserId of gwSet) {
+      if (!dbSet.has(platformUserId)) {
+        const accRes = await this.pool.query<{ id: string }>(
+          'SELECT id FROM accounts WHERE platform_user_id = $1',
+          [platformUserId],
+        );
+        await this.pool.query(
+          `INSERT INTO group_members (group_id, platform_user_id, account_id, role)
+           VALUES ($1, $2, $3, 'member')
+           ON CONFLICT (group_id, platform_user_id) DO NOTHING`,
+          [groupId, platformUserId, accRes.rows[0]?.id ?? null],
+        );
+      }
+    }
+
+    return gwMembers;
   }
 
   private async executeLeaveAllJob(jobId: string, group: GroupRow): Promise<void> {
@@ -551,25 +704,36 @@ export class GroupService {
         }
       }
 
-      // 3. Ensure DB member list matches gateway
-      await this.reconcileMembersWithGateway(group.id, group.gateway_group_id);
+      // 3. F11: Bidirectional reconciliation with gateway — fail job if gateway cannot be verified
+      let verifiedConsistent = false;
+      try {
+        await this.reconcileMembersWithGateway(group.id, group.gateway_group_id);
+        verifiedConsistent = true;
+      } catch (err) {
+        const code = err instanceof GatewayError ? err.code : 'RECONCILE_FAILED';
+        errors.push({ step: `leave:${group.creator_account_id}`, code });
+      }
 
-      if (errors.length === 0) {
-        await this.pool.query("UPDATE groups SET status = 'left', updated_at = NOW() WHERE id = $1", [
-          group.id,
-        ]);
-        await this.pool.query('DELETE FROM group_members WHERE group_id = $1', [group.id]);
+      if (errors.length === 0 && verifiedConsistent) {
+        await this.pool.query(
+          "UPDATE groups SET status = 'left', updated_at = NOW() WHERE id = $1",
+          [group.id],
+        );
       }
 
       const status: JobStatus = errors.length > 0 ? 'failed' : 'finished';
       await this.pool.query(
-        `UPDATE jobs SET status = $2, errors = $3::jsonb, updated_at = NOW() WHERE id = $1`,
+        `UPDATE jobs
+         SET status = $2, errors = $3::jsonb, lease_owner = NULL, lease_until = NULL, updated_at = NOW()
+         WHERE id = $1`,
         [jobId, status, JSON.stringify(errors)],
       );
     } catch {
       errors.push({ step: `leave:${group.creator_account_id}`, code: 'INTERNAL_ERROR' });
       await this.pool.query(
-        `UPDATE jobs SET status = 'failed', errors = $2::jsonb, updated_at = NOW() WHERE id = $1`,
+        `UPDATE jobs
+         SET status = 'failed', errors = $2::jsonb, lease_owner = NULL, lease_until = NULL, updated_at = NOW()
+         WHERE id = $1`,
         [jobId, JSON.stringify(errors)],
       );
     }

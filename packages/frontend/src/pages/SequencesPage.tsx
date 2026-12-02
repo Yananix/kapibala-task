@@ -564,7 +564,7 @@ export const SequencesPage: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={starting}
+                disabled={starting || Boolean(preflight.firstError)}
                 onClick={() => void handleStartRun()}
                 className="px-4 py-1.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
               >

@@ -19,6 +19,7 @@ export interface AuthUser {
   role: UserRole;
   sessionId: string;
   jti: string;
+  expMs: number;
 }
 
 export interface LoginResult {
@@ -60,6 +61,7 @@ export class AuthService {
   private readonly jwtSecret: string;
   private readonly accessTokenTtlSeconds: number;
   private readonly refreshTokenTtlSeconds: number;
+  private readonly sessionRevokedListeners = new Set<(sessionId: string) => void>();
 
   constructor(options: {
     pool: pg.Pool;
@@ -71,6 +73,23 @@ export class AuthService {
     this.jwtSecret = options.jwtSecret;
     this.accessTokenTtlSeconds = options.accessTokenTtlSeconds ?? ACCESS_TOKEN_TTL_SECONDS;
     this.refreshTokenTtlSeconds = options.refreshTokenTtlSeconds ?? REFRESH_TOKEN_TTL_SECONDS;
+  }
+
+  onSessionRevoked(listener: (sessionId: string) => void): () => void {
+    this.sessionRevokedListeners.add(listener);
+    return () => {
+      this.sessionRevokedListeners.delete(listener);
+    };
+  }
+
+  private emitSessionRevoked(sessionId: string): void {
+    for (const listener of this.sessionRevokedListeners) {
+      try {
+        listener(sessionId);
+      } catch {
+        // Isolate listener failures
+      }
+    }
   }
 
   async login(username: string, password: string): Promise<LoginResult> {
@@ -124,7 +143,8 @@ export class AuthService {
     const tokenHash = hashToken(rawRefreshToken);
 
     const outcome = await withTransaction<
-      { ok: true; accessToken: string; refreshToken: string } | { ok: false; message: string }
+      | { ok: true; accessToken: string; refreshToken: string }
+      | { ok: false; message: string; revokedSessionId?: string }
     >(this.pool, async (client) => {
       const res = await client.query<RefreshTokenJoinRow>(
         `SELECT
@@ -161,7 +181,11 @@ export class AuthService {
           'UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE session_id = $1',
           [row.session_id],
         );
-        return { ok: false, message: 'Refresh token reuse detected; session revoked' };
+        return {
+          ok: false,
+          message: 'Refresh token reuse detected; session revoked',
+          revokedSessionId: row.session_id,
+        };
       }
 
       if (row.session_revoked_at !== null || row.token_revoked_at !== null) {
@@ -194,6 +218,9 @@ export class AuthService {
     });
 
     if (!outcome.ok) {
+      if (outcome.revokedSessionId) {
+        this.emitSessionRevoked(outcome.revokedSessionId);
+      }
       throw Errors.unauthorized(outcome.message);
     }
 
@@ -214,6 +241,7 @@ export class AuthService {
         [sessionId],
       );
     });
+    this.emitSessionRevoked(sessionId);
   }
 
   async verifyAccessTokenActive(token: string): Promise<AuthUser> {
@@ -237,6 +265,7 @@ export class AuthService {
       role: payload.role,
       sessionId: payload.sid,
       jti: payload.jti,
+      expMs: payload.exp * 1000,
     };
   }
 }

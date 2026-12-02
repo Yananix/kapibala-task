@@ -188,7 +188,6 @@ export class SequenceService {
       throw Errors.notFound('SEQUENCE_NOT_FOUND', `Sequence ${sequenceId} not found`);
     }
 
-    // Pre-flight check BEFORE inserting any DB record (S8)
     const resolvedSteps = resolveSequenceSteps(seq.steps, vars, stepVars);
     const runId = `srun_${randomUUID()}`;
     const firstStep = resolvedSteps[0];
@@ -315,9 +314,8 @@ export class SequenceService {
   }
 
   /**
-   * B1 restart recovery: reschedule ONLY the earliest overdue pending step to
-   * NOW() + step.delaySeconds, and clear scheduled_at on all subsequent pending steps
-   * so they remain anchored to their predecessor's sentAt (preventing avalanche).
+   * B1 restart recovery: reschedule ONLY the earliest overdue pending step (without client_msg_id)
+   * to NOW() + step.delaySeconds, and clear scheduled_at on all subsequent pending steps.
    */
   async recoverAfterRestart(): Promise<void> {
     const runningRuns = await this.pool.query<{ id: string }>(
@@ -331,6 +329,7 @@ export class SequenceService {
            FROM sequence_run_steps
            WHERE run_id = $1
              AND status = 'pending'
+             AND client_msg_id IS NULL
              AND scheduled_at IS NOT NULL
              AND scheduled_at <= NOW()
            ORDER BY step_index ASC
@@ -344,7 +343,7 @@ export class SequenceService {
 
         await client.query(
           `UPDATE sequence_run_steps
-           SET scheduled_at = NOW() + make_interval(secs => $2),
+           SET scheduled_at = NOW() + make_interval(secs => $2::double precision),
                updated_at = NOW()
            WHERE id = $1`,
           [earliest.id, earliest.delay_seconds],
@@ -393,70 +392,66 @@ export class SequenceService {
     return { kind: 'none' };
   }
 
-  private async advanceRunAfterStep(
+  private async advanceRunInTx(
+    client: pg.PoolClient,
     runId: string,
     groupId: string,
     completedStepIndex: number,
-    anchorTimestampSql: string,
     anchorParam?: string,
-  ): Promise<void> {
-    const ev = await withTransaction(this.pool, async (client) => {
-      const nextRes = await client.query<{ id: string; step_index: number; delay_seconds: number }>(
-        `SELECT id, step_index, delay_seconds
-         FROM sequence_run_steps
-         WHERE run_id = $1 AND step_index > $2 AND status = 'pending'
-         ORDER BY step_index ASC
-         LIMIT 1
-         FOR UPDATE`,
-        [runId, completedStepIndex],
-      );
+  ): Promise<WsEventFrame> {
+    const nextRes = await client.query<{ id: string; step_index: number; delay_seconds: number }>(
+      `SELECT id, step_index, delay_seconds
+       FROM sequence_run_steps
+       WHERE run_id = $1 AND step_index > $2 AND status IN ('pending', 'accepted')
+       ORDER BY step_index ASC
+       LIMIT 1
+       FOR UPDATE`,
+      [runId, completedStepIndex],
+    );
 
-      const nextStep = nextRes.rows[0];
-      if (!nextStep) {
-        await client.query(
-          `UPDATE sequence_runs SET status = 'finished', updated_at = NOW() WHERE id = $1 AND status = 'running'`,
-          [runId],
-        );
-        return recordEvent(client, 'sequence_run', {
-          runId,
-          groupId,
-          status: 'finished',
-          currentStepIndex: completedStepIndex,
-        });
-      }
-
-      if (anchorParam !== undefined) {
-        await client.query(
-          `UPDATE sequence_run_steps
-           SET scheduled_at = GREATEST($2::timestamptz, NOW()) + make_interval(secs => $3),
-               updated_at = NOW()
-           WHERE id = $1 AND scheduled_at IS NULL`,
-          [nextStep.id, anchorParam, nextStep.delay_seconds],
-        );
-      } else {
-        await client.query(
-          `UPDATE sequence_run_steps
-           SET scheduled_at = ${anchorTimestampSql} + make_interval(secs => $2),
-               updated_at = NOW()
-           WHERE id = $1 AND scheduled_at IS NULL`,
-          [nextStep.id, nextStep.delay_seconds],
-        );
-      }
-
+    const nextStep = nextRes.rows[0];
+    if (!nextStep) {
       await client.query(
-        `UPDATE sequence_runs SET current_step_index = $2, updated_at = NOW() WHERE id = $1 AND status = 'running'`,
-        [runId, nextStep.step_index],
+        `UPDATE sequence_runs SET status = 'finished', updated_at = NOW() WHERE id = $1 AND status = 'running'`,
+        [runId],
       );
-
       return recordEvent(client, 'sequence_run', {
         runId,
         groupId,
-        status: 'running',
-        currentStepIndex: nextStep.step_index,
+        status: 'finished',
+        currentStepIndex: completedStepIndex,
       });
-    });
+    }
 
-    this.eventBus.publish(ev);
+    if (anchorParam !== undefined) {
+      await client.query(
+        `UPDATE sequence_run_steps
+         SET scheduled_at = GREATEST($2::timestamptz, NOW()) + make_interval(secs => $3::double precision),
+             updated_at = NOW()
+         WHERE id = $1 AND scheduled_at IS NULL`,
+        [nextStep.id, anchorParam, nextStep.delay_seconds],
+      );
+    } else {
+      await client.query(
+        `UPDATE sequence_run_steps
+         SET scheduled_at = NOW() + make_interval(secs => $2::double precision),
+             updated_at = NOW()
+         WHERE id = $1 AND scheduled_at IS NULL`,
+        [nextStep.id, nextStep.delay_seconds],
+      );
+    }
+
+    await client.query(
+      `UPDATE sequence_runs SET current_step_index = $2, updated_at = NOW() WHERE id = $1 AND status = 'running'`,
+      [runId, nextStep.step_index],
+    );
+
+    return recordEvent(client, 'sequence_run', {
+      runId,
+      groupId,
+      status: 'running',
+      currentStepIndex: nextStep.step_index,
+    });
   }
 
   async tick(): Promise<void> {
@@ -513,45 +508,67 @@ export class SequenceService {
         const step = stepRes.rows[0];
         if (!step) continue;
 
-        // If step was skipped asynchronously (e.g., by account terminal cascade), advance the run!
-        if (step.status === 'skipped') {
-          await this.advanceRunAfterStep(
-            run.id,
-            run.group_id,
-            step.step_index,
-            'NOW()',
-            step.sent_at ? step.sent_at.toISOString() : undefined,
-          );
-          continue;
-        }
-
-        // If step is accepted (sent to outbound queue), check underlying message delivery status
-        if (step.status === 'accepted' && step.client_msg_id) {
-          const msg = await this.messageService.getMessageByClientMsgId(step.client_msg_id);
-          if (!msg) continue;
-
-          if (msg.deliveryStatus === 'sent') {
-            await this.pool.query(
-              `UPDATE sequence_run_steps
-               SET status = 'sent', sent_at = $2::timestamptz, updated_at = NOW()
-               WHERE id = $1 AND status = 'accepted'`,
-              [step.id, msg.sentAt],
-            );
-            await this.advanceRunAfterStep(
+        // F4 self-healing: if current step is already 'sent' or 'skipped' (e.g., interrupted before advancing), advance atomically!
+        if (step.status === 'sent' || step.status === 'skipped') {
+          const ev = await withTransaction(this.pool, (client) =>
+            this.advanceRunInTx(
+              client,
               run.id,
               run.group_id,
               step.step_index,
-              'NOW()',
-              msg.sentAt,
-            );
-          } else if (msg.deliveryStatus === 'cancelled' && msg.failCode === 'ACCOUNT_TERMINAL') {
+              step.sent_at ? step.sent_at.toISOString() : undefined,
+            ),
+          );
+          this.eventBus.publish(ev);
+          continue;
+        }
+
+        // F4: If step has a linked client_msg_id (either pending/queued or accepted), reconcile with messages table
+        if (step.client_msg_id && (step.status === 'pending' || step.status === 'accepted')) {
+          const msg = await this.messageService.getMessageByClientMsgId(step.client_msg_id);
+          if (!msg) {
+            // F4 self-healing: orphan step referencing a missing message row -> reset cleanly to pending
             await this.pool.query(
               `UPDATE sequence_run_steps
-               SET status = 'skipped', sent_at = NOW(), updated_at = NOW()
-               WHERE id = $1 AND status = 'accepted'`,
+               SET status = 'pending', client_msg_id = NULL, account_id = NULL, updated_at = NOW()
+               WHERE id = $1 AND status IN ('pending', 'accepted')`,
               [step.id],
             );
-            await this.advanceRunAfterStep(run.id, run.group_id, step.step_index, 'NOW()');
+            continue;
+          }
+
+          if (msg.deliveryStatus === 'accepted' && step.status === 'pending') {
+            // F4: Only mark step 'accepted' once gateway actually returned 202
+            await this.pool.query(
+              `UPDATE sequence_run_steps SET status = 'accepted', updated_at = NOW() WHERE id = $1 AND status = 'pending'`,
+              [step.id],
+            );
+            continue;
+          }
+
+          if (msg.deliveryStatus === 'sent') {
+            // F4: Mark step sent AND advance run in ONE atomic transaction
+            const ev = await withTransaction(this.pool, async (client) => {
+              await client.query(
+                `UPDATE sequence_run_steps
+                 SET status = 'sent', sent_at = $2::timestamptz, updated_at = NOW()
+                 WHERE id = $1 AND status IN ('pending', 'accepted')`,
+                [step.id, msg.sentAt],
+              );
+              return this.advanceRunInTx(client, run.id, run.group_id, step.step_index, msg.sentAt);
+            });
+            this.eventBus.publish(ev);
+          } else if (msg.deliveryStatus === 'cancelled' && msg.failCode === 'ACCOUNT_TERMINAL') {
+            const ev = await withTransaction(this.pool, async (client) => {
+              await client.query(
+                `UPDATE sequence_run_steps
+                 SET status = 'skipped', sent_at = NOW(), updated_at = NOW()
+                 WHERE id = $1 AND status IN ('pending', 'accepted')`,
+                [step.id],
+              );
+              return this.advanceRunInTx(client, run.id, run.group_id, step.step_index);
+            });
+            this.eventBus.publish(ev);
           } else if (msg.deliveryStatus === 'failed' || msg.deliveryStatus === 'cancelled') {
             if (msg.failCode === 'GROUP_WRITE_FORBIDDEN' || msg.failCode === 'GROUP_UNREACHABLE') {
               await this.pool.query(
@@ -581,50 +598,56 @@ export class SequenceService {
           continue;
         }
 
-        // If step is pending and due, pick account and send (or skip / wait for rate_limited)
-        if (step.status === 'pending' && step.is_due) {
+        // If step is pending, has no client_msg_id yet, and is due: atomically enqueue message + link step!
+        if (step.status === 'pending' && !step.client_msg_id && step.is_due) {
           const picked = await this.pickAccountForStep(run.group_id, step.account_role);
           if (picked.kind === 'wait_rate_limited') {
             continue;
           }
           if (picked.kind === 'none') {
-            await this.pool.query(
-              `UPDATE sequence_run_steps
-               SET status = 'skipped', sent_at = NOW(), updated_at = NOW()
-               WHERE id = $1 AND status = 'pending'`,
-              [step.id],
-            );
-            await this.advanceRunAfterStep(run.id, run.group_id, step.step_index, 'NOW()');
+            const ev = await withTransaction(this.pool, async (client) => {
+              await client.query(
+                `UPDATE sequence_run_steps
+                 SET status = 'skipped', sent_at = NOW(), updated_at = NOW()
+                 WHERE id = $1 AND status = 'pending' AND client_msg_id IS NULL`,
+                [step.id],
+              );
+              return this.advanceRunInTx(client, run.id, run.group_id, step.step_index);
+            });
+            this.eventBus.publish(ev);
             continue;
           }
 
           const clientMsgId = randomUUID();
-          const claimed = await this.pool.query(
-            `UPDATE sequence_run_steps
-             SET status = 'accepted',
-                 account_id = $2,
-                 client_msg_id = $3,
-                 updated_at = NOW()
-             WHERE id = $1 AND status = 'pending'`,
-            [step.id, picked.accountId, clientMsgId],
-          );
-          if (claimed.rowCount === 0) continue;
-
           try {
-            await this.messageService.enqueueSend({
-              groupId: run.group_id,
-              accountId: picked.accountId,
-              text: step.rendered_text,
-              clientMsgId,
+            // F4: Single atomic transaction links step <-> outbound message row
+            const msgEv = await withTransaction(this.pool, async (client) => {
+              const claimed = await client.query(
+                `UPDATE sequence_run_steps
+                 SET account_id = $2,
+                     client_msg_id = $3,
+                     updated_at = NOW()
+                 WHERE id = $1 AND status = 'pending' AND client_msg_id IS NULL`,
+                [step.id, picked.accountId, clientMsgId],
+              );
+              if (claimed.rowCount === 0) {
+                return null;
+              }
+              const enq = await this.messageService.enqueueSendInTx(client, {
+                groupId: run.group_id,
+                accountId: picked.accountId,
+                text: step.rendered_text,
+                clientMsgId,
+              });
+              return enq.ev;
             });
+
+            if (msgEv) {
+              this.eventBus.publish(msgEv);
+              this.messageService.triggerDispatch();
+            }
           } catch {
-            // Revert to pending if account became unavailable right at enqueue
-            await this.pool.query(
-              `UPDATE sequence_run_steps
-               SET status = 'pending', account_id = NULL, client_msg_id = NULL, updated_at = NOW()
-               WHERE id = $1 AND status = 'accepted'`,
-              [step.id],
-            );
+            // Transaction rolled back cleanly; retry on next tick
           }
         }
       }

@@ -107,6 +107,14 @@ export class PlatformWsClient {
         }
 
         if (typeof msg.seq === 'number' && typeof msg.type === 'string') {
+          // F9: Ephemeral alerts (seq === 0) pass straight to listeners without altering seq cursor
+          if (msg.seq === 0) {
+            const frame = msg as unknown as WsEventFrame;
+            for (const listener of this.listeners) {
+              listener(frame);
+            }
+            return;
+          }
           if (this.seenSeqs.has(msg.seq)) {
             return;
           }

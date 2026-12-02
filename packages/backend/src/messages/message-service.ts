@@ -33,6 +33,7 @@ interface MessageRow {
   is_own: boolean;
   text: string;
   sent_at: Date;
+  sent_at_cursor?: string;
   delivery_status: DeliveryStatus | null;
   fail_code: string | null;
 }
@@ -42,15 +43,19 @@ interface CursorPayload {
   id: string;
 }
 
-function encodeCursor(sentAt: Date, id: string): string {
-  const payload: CursorPayload = { sentAt: sentAt.toISOString(), id };
+function encodeCursor(sentAtExactIso: string, id: string): string {
+  const payload: CursorPayload = { sentAt: sentAtExactIso, id };
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
 }
 
 function decodeCursor(cursor: string): CursorPayload {
   try {
     const raw = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as Partial<CursorPayload>;
-    if (typeof raw.sentAt !== 'string' || typeof raw.id !== 'string' || Number.isNaN(Date.parse(raw.sentAt))) {
+    if (
+      typeof raw.sentAt !== 'string' ||
+      typeof raw.id !== 'string' ||
+      Number.isNaN(Date.parse(raw.sentAt))
+    ) {
       throw new Error('Invalid cursor fields');
     }
     return { sentAt: raw.sentAt, id: raw.id };
@@ -81,6 +86,7 @@ export interface InboundMessageResult {
   sentAt?: string;
   isOwn?: boolean;
   mediaUrl?: string;
+  events: WsEventFrame[];
 }
 
 export class MessageService {
@@ -92,7 +98,10 @@ export class MessageService {
   private dispatching = false;
   private reconciling = false;
   private readonly timeoutConfirmMs: number;
-  private onMessageSentListeners = new Set<(info: { groupId: string; clientMsgId: string; msgId: string; sentAt: string }) => void>();
+  private readonly inFlightClientMsgIds = new Set<string>();
+  private onMessageSentListeners = new Set<
+    (info: { groupId: string; clientMsgId: string; msgId: string; sentAt: string }) => void
+  >();
 
   constructor(options: {
     pool: pg.Pool;
@@ -115,79 +124,112 @@ export class MessageService {
     return () => this.onMessageSentListeners.delete(listener);
   }
 
+  notifyMessageSent(info: {
+    groupId: string;
+    clientMsgId: string;
+    msgId: string;
+    sentAt: string;
+  }): void {
+    for (const listener of this.onMessageSentListeners) {
+      try {
+        listener(info);
+      } catch {
+        // Isolate listener failures
+      }
+    }
+  }
+
+  /**
+   * F4/F5/F8: Enqueues an outbound message inside a caller-supplied transaction while holding
+   * FOR SHARE locks on both `accounts` and `groups` so concurrent terminal cascades strictly serialize.
+   */
+  async enqueueSendInTx(
+    client: pg.PoolClient,
+    params: {
+      groupId: string;
+      accountId: string;
+      text: string;
+      clientMsgId?: string;
+    },
+  ): Promise<{ clientMsgId: string; ev: WsEventFrame }> {
+    const { groupId, accountId, text } = params;
+    const clientMsgId = params.clientMsgId ?? randomUUID();
+
+    // Consistent lock order: accounts -> groups (matches AccountService & GroupService)
+    const accRes = await client.query<{
+      id: string;
+      status: string;
+      platform_user_id: string | null;
+    }>('SELECT id, status, platform_user_id FROM accounts WHERE id = $1 FOR SHARE', [accountId]);
+    const acc = accRes.rows[0];
+    if (!acc) {
+      throw Errors.notFound('ACCOUNT_NOT_FOUND', `Account ${accountId} not found`);
+    }
+    if (acc.status !== 'online' && acc.status !== 'rate_limited') {
+      throw Errors.conflict(
+        'ACCOUNT_UNAVAILABLE',
+        `Account ${accountId} is unavailable (status: ${acc.status})`,
+      );
+    }
+
+    const groupRes = await client.query<{ id: string; status: string }>(
+      'SELECT id, status FROM groups WHERE id = $1 FOR SHARE',
+      [groupId],
+    );
+    const group = groupRes.rows[0];
+    if (!group) {
+      throw Errors.notFound('GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    }
+    if (group.status !== 'active') {
+      throw Errors.conflict('GROUP_UNREACHABLE', `Group ${groupId} is ${group.status}`);
+    }
+
+    const memberRes = await client.query<{ platform_user_id: string }>(
+      'SELECT platform_user_id FROM group_members WHERE group_id = $1 AND account_id = $2',
+      [groupId, accountId],
+    );
+    const member = memberRes.rows[0];
+    if (!member) {
+      throw Errors.conflict(
+        'ACCOUNT_NOT_IN_GROUP',
+        `Account ${accountId} is not a member of group ${groupId}`,
+      );
+    }
+
+    await client.query(
+      `INSERT INTO messages (
+         group_id, client_msg_id, sender_account_id, sender_platform_user_id,
+         is_own, text, sent_at, delivery_status
+       )
+       VALUES ($1, $2, $3, $4, TRUE, $5, NOW(), 'queued')`,
+      [groupId, clientMsgId, accountId, acc.platform_user_id ?? member.platform_user_id, text],
+    );
+
+    const ev = await recordEvent(client, 'message', {
+      groupId,
+      msgId: null,
+      clientMsgId,
+      isOwn: true,
+      deliveryStatus: 'queued',
+    });
+
+    return { clientMsgId, ev };
+  }
+
   async enqueueSend(params: {
     groupId: string;
     accountId: string;
     text: string;
     clientMsgId?: string;
   }): Promise<{ clientMsgId: string }> {
-    const { groupId, accountId, text } = params;
-    const clientMsgId = params.clientMsgId ?? randomUUID();
-
-    const events = await withTransaction(this.pool, async (client) => {
-      const groupRes = await client.query<{ id: string; status: string }>(
-        'SELECT id, status FROM groups WHERE id = $1',
-        [groupId],
-      );
-      const group = groupRes.rows[0];
-      if (!group) {
-        throw Errors.notFound('GROUP_NOT_FOUND', `Group ${groupId} not found`);
-      }
-      if (group.status !== 'active') {
-        throw Errors.conflict('GROUP_UNREACHABLE', `Group ${groupId} is ${group.status}`);
-      }
-
-      const accRes = await client.query<{ id: string; status: string; platform_user_id: string | null }>(
-        'SELECT id, status, platform_user_id FROM accounts WHERE id = $1',
-        [accountId],
-      );
-      const acc = accRes.rows[0];
-      if (!acc) {
-        throw Errors.notFound('ACCOUNT_NOT_FOUND', `Account ${accountId} not found`);
-      }
-      if (acc.status !== 'online' && acc.status !== 'rate_limited') {
-        throw Errors.conflict(
-          'ACCOUNT_UNAVAILABLE',
-          `Account ${accountId} is unavailable (status: ${acc.status})`,
-        );
-      }
-
-      const memberRes = await client.query<{ platform_user_id: string }>(
-        'SELECT platform_user_id FROM group_members WHERE group_id = $1 AND account_id = $2',
-        [groupId, accountId],
-      );
-      const member = memberRes.rows[0];
-      if (!member) {
-        throw Errors.conflict(
-          'ACCOUNT_NOT_IN_GROUP',
-          `Account ${accountId} is not a member of group ${groupId}`,
-        );
-      }
-
-      await client.query(
-        `INSERT INTO messages (
-           group_id, client_msg_id, sender_account_id, sender_platform_user_id,
-           is_own, text, sent_at, delivery_status
-         )
-         VALUES ($1, $2, $3, $4, TRUE, $5, NOW(), 'queued')`,
-        [groupId, clientMsgId, accountId, acc.platform_user_id ?? member.platform_user_id, text],
-      );
-
-      const ev = await recordEvent(client, 'message', {
-        groupId,
-        msgId: null,
-        clientMsgId,
-        isOwn: true,
-      });
-      return [ev];
-    });
-
-    this.eventBus.publish(events);
-
-    // Kick off immediate dispatch attempt in background
+    const result = await withTransaction(this.pool, (client) => this.enqueueSendInTx(client, params));
+    this.eventBus.publish(result.ev);
     void this.processOutboundQueue().catch(() => {});
+    return { clientMsgId: result.clientMsgId };
+  }
 
-    return { clientMsgId };
+  triggerDispatch(): void {
+    void this.processOutboundQueue().catch(() => {});
   }
 
   async getMessageByClientMsgId(clientMsgId: string): Promise<MessageDto | null> {
@@ -214,10 +256,17 @@ export class MessageService {
       throw Errors.notFound('GROUP_NOT_FOUND', `Group ${params.groupId} not found`);
     }
 
+    // F7: Preserve full PostgreSQL microsecond precision in cursor to prevent same-ms skips
+    const selectCols = `
+      id, group_id, msg_id, client_msg_id, sender_account_id, sender_platform_user_id,
+      is_own, text, sent_at,
+      to_char(sent_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS sent_at_cursor,
+      delivery_status, fail_code
+    `;
+
     const res = cursor
       ? await this.pool.query<MessageRow>(
-          `SELECT id, group_id, msg_id, client_msg_id, sender_account_id, sender_platform_user_id,
-                  is_own, text, sent_at, delivery_status, fail_code
+          `SELECT ${selectCols}
            FROM messages
            WHERE group_id = $1
              AND (sent_at < $2::timestamptz OR (sent_at = $2::timestamptz AND id < $3::bigint))
@@ -226,8 +275,7 @@ export class MessageService {
           [params.groupId, cursor.sentAt, cursor.id, limit + 1],
         )
       : await this.pool.query<MessageRow>(
-          `SELECT id, group_id, msg_id, client_msg_id, sender_account_id, sender_platform_user_id,
-                  is_own, text, sent_at, delivery_status, fail_code
+          `SELECT ${selectCols}
            FROM messages
            WHERE group_id = $1
            ORDER BY sent_at DESC, id DESC
@@ -238,7 +286,10 @@ export class MessageService {
     const hasMore = res.rows.length > limit;
     const pageRows = hasMore ? res.rows.slice(0, limit) : res.rows;
     const lastRow = pageRows[pageRows.length - 1];
-    const nextCursor = hasMore && lastRow ? encodeCursor(lastRow.sent_at, lastRow.id) : null;
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeCursor(lastRow.sent_at_cursor ?? lastRow.sent_at.toISOString(), lastRow.id)
+        : null;
 
     return {
       items: pageRows.map(toDto),
@@ -246,43 +297,56 @@ export class MessageService {
     };
   }
 
-  async markGroupUnreachable(groupId: string): Promise<void> {
-    const events = await withTransaction(this.pool, async (client) => {
-      const emitted: WsEventFrame[] = [];
-      await client.query(
-        `UPDATE groups SET status = 'unreachable', updated_at = NOW() WHERE id = $1 AND status = 'active'`,
-        [groupId],
-      );
+  async markGroupUnreachableInTx(client: pg.PoolClient, groupId: string): Promise<WsEventFrame[]> {
+    const emitted: WsEventFrame[] = [];
+    await client.query(
+      `UPDATE groups SET status = 'unreachable', updated_at = NOW() WHERE id = $1 AND status = 'active'`,
+      [groupId],
+    );
 
-      // Stop any running sequence runs for this group
-      const stoppedRuns = await client.query<{ id: string; current_step_index: number }>(
-        `UPDATE sequence_runs
-         SET status = 'stopped', updated_at = NOW()
-         WHERE group_id = $1 AND status = 'running'
-         RETURNING id, current_step_index`,
-        [groupId],
-      );
-      for (const run of stoppedRuns.rows) {
-        const ev = await recordEvent(client, 'sequence_run', {
-          runId: run.id,
+    const stoppedRuns = await client.query<{ id: string; current_step_index: number }>(
+      `UPDATE sequence_runs
+       SET status = 'stopped', updated_at = NOW()
+       WHERE group_id = $1 AND status = 'running'
+       RETURNING id, current_step_index`,
+      [groupId],
+    );
+    for (const run of stoppedRuns.rows) {
+      const ev = await recordEvent(client, 'sequence_run', {
+        runId: run.id,
+        groupId,
+        status: 'stopped',
+        currentStepIndex: run.current_step_index,
+      });
+      emitted.push(ev);
+    }
+
+    const cancelledMsgs = await client.query<{ client_msg_id: string | null }>(
+      `UPDATE messages
+       SET delivery_status = 'cancelled', fail_code = 'GROUP_UNREACHABLE', updated_at = NOW()
+       WHERE group_id = $1 AND delivery_status = 'queued' AND dispatch_started_at IS NULL
+       RETURNING client_msg_id`,
+      [groupId],
+    );
+    for (const row of cancelledMsgs.rows) {
+      emitted.push(
+        await recordEvent(client, 'message', {
           groupId,
-          status: 'stopped',
-          currentStepIndex: run.current_step_index,
-        });
-        emitted.push(ev);
-      }
-
-      // Cancel any other queued outbound messages for this unreachable group
-      await client.query(
-        `UPDATE messages
-         SET delivery_status = 'cancelled', fail_code = 'GROUP_UNREACHABLE', updated_at = NOW()
-         WHERE group_id = $1 AND delivery_status = 'queued' AND dispatch_started_at IS NULL`,
-        [groupId],
+          msgId: null,
+          clientMsgId: row.client_msg_id,
+          isOwn: true,
+          deliveryStatus: 'cancelled',
+        }),
       );
+    }
 
-      return emitted;
-    });
+    return emitted;
+  }
 
+  async markGroupUnreachable(groupId: string): Promise<void> {
+    const events = await withTransaction(this.pool, (client) =>
+      this.markGroupUnreachableInTx(client, groupId),
+    );
     if (events.length > 0) {
       this.eventBus.publish(events);
     }
@@ -331,6 +395,22 @@ export class MessageService {
     }
   }
 
+  private async emitStatusUpdate(
+    groupId: string,
+    clientMsgId: string,
+    deliveryStatus: DeliveryStatus,
+    msgId: string | null = null,
+  ): Promise<void> {
+    const ev = await this.eventBus.recordAndPublish(this.pool, 'message', {
+      groupId,
+      msgId,
+      clientMsgId,
+      isOwn: true,
+      deliveryStatus,
+    });
+    void ev;
+  }
+
   private async dispatchOne(row: {
     id: string;
     group_id: string;
@@ -352,6 +432,7 @@ export class MessageService {
       return;
     }
 
+    this.inFlightClientMsgIds.add(row.client_msg_id);
     try {
       await this.gateway.sendMessage(row.gateway_group_id, {
         accountId: row.sender_account_id,
@@ -359,21 +440,29 @@ export class MessageService {
         text: row.text,
       });
 
-      // Only advance queued -> accepted (never regress if SSE message_sent already set sent)
-      await this.pool.query(
+      const upd = await this.pool.query(
         `UPDATE messages
          SET delivery_status = 'accepted', updated_at = NOW()
          WHERE id = $1 AND delivery_status = 'queued'`,
         [row.id],
       );
+      if (upd.rowCount && upd.rowCount > 0) {
+        await this.emitStatusUpdate(row.group_id, row.client_msg_id, 'accepted');
+      }
     } catch (err) {
       if (!(err instanceof GatewayError)) {
-        await this.pool.query(
+        const upd = await this.pool.query(
           `UPDATE messages
-           SET delivery_status = 'unknown', timeout_at = COALESCE(timeout_at, NOW()), updated_at = NOW()
+           SET delivery_status = 'unknown',
+               timeout_at = COALESCE(timeout_at, NOW()),
+               first_timeout_at = COALESCE(first_timeout_at, NOW()),
+               updated_at = NOW()
            WHERE id = $1 AND delivery_status = 'queued'`,
           [row.id],
         );
+        if (upd.rowCount && upd.rowCount > 0) {
+          await this.emitStatusUpdate(row.group_id, row.client_msg_id, 'unknown');
+        }
         return;
       }
 
@@ -400,36 +489,48 @@ export class MessageService {
           break;
         }
         case 'GROUP_WRITE_FORBIDDEN': {
-          await this.pool.query(
+          const upd = await this.pool.query(
             `UPDATE messages
              SET delivery_status = 'failed', fail_code = 'GROUP_WRITE_FORBIDDEN', updated_at = NOW()
              WHERE id = $1 AND delivery_status IN ('queued', 'accepted', 'unknown')`,
             [row.id],
           );
+          if (upd.rowCount && upd.rowCount > 0) {
+            await this.emitStatusUpdate(row.group_id, row.client_msg_id, 'failed');
+          }
           await this.markGroupUnreachable(row.group_id);
           break;
         }
         case 'SENDER_NOT_IN_GROUP':
         case 'ACCOUNT_OFFLINE': {
-          await this.pool.query(
+          const upd = await this.pool.query(
             `UPDATE messages
              SET delivery_status = 'failed', fail_code = $2, updated_at = NOW()
              WHERE id = $1 AND delivery_status IN ('queued', 'accepted', 'unknown')`,
             [row.id, err.code],
           );
+          if (upd.rowCount && upd.rowCount > 0) {
+            await this.emitStatusUpdate(row.group_id, row.client_msg_id, 'failed');
+          }
           break;
         }
         case 'NETWORK_TIMEOUT': {
-          await this.pool.query(
+          const upd = await this.pool.query(
             `UPDATE messages
-             SET delivery_status = 'unknown', timeout_at = COALESCE(timeout_at, NOW()), updated_at = NOW()
+             SET delivery_status = 'unknown',
+                 timeout_at = COALESCE(timeout_at, NOW()),
+                 first_timeout_at = COALESCE(first_timeout_at, NOW()),
+                 updated_at = NOW()
              WHERE id = $1 AND delivery_status = 'queued'`,
             [row.id],
           );
+          if (upd.rowCount && upd.rowCount > 0) {
+            await this.emitStatusUpdate(row.group_id, row.client_msg_id, 'unknown');
+          }
           break;
         }
         case 'SERVICE_UNAVAILABLE': {
-          // Gateway rejected before accepting; keep queued for next tick
+          // Explicit HTTP 503 from gateway: rejected before processing, safe to keep queued
           await this.pool.query(
             `UPDATE messages
              SET dispatch_started_at = NULL, updated_at = NOW()
@@ -439,14 +540,19 @@ export class MessageService {
           break;
         }
         default: {
-          await this.pool.query(
+          const upd = await this.pool.query(
             `UPDATE messages
              SET delivery_status = 'failed', fail_code = $2, updated_at = NOW()
              WHERE id = $1 AND delivery_status IN ('queued', 'accepted', 'unknown')`,
             [row.id, err.code],
           );
+          if (upd.rowCount && upd.rowCount > 0) {
+            await this.emitStatusUpdate(row.group_id, row.client_msg_id, 'failed');
+          }
         }
       }
+    } finally {
+      this.inFlightClientMsgIds.delete(row.client_msg_id);
     }
   }
 
@@ -454,16 +560,34 @@ export class MessageService {
     if (this.reconciling) return;
     this.reconciling = true;
     try {
-      // Promote any stale mid-flight rows left over from a prior crash into 'unknown'
-      await this.pool.query(
-        `UPDATE messages
-         SET delivery_status = 'unknown',
-             timeout_at = COALESCE(timeout_at, dispatch_started_at, NOW()),
-             updated_at = NOW()
-         WHERE delivery_status = 'queued'
-           AND dispatch_started_at IS NOT NULL
-           AND dispatch_started_at < NOW() - INTERVAL '3 seconds'`,
-      );
+      // F6: Only promote orphaned mid-flight rows older than 5s (> 3s HTTP send timeout)
+      // and never touch clientMsgIds currently active in this process.
+      const inFlightList = Array.from(this.inFlightClientMsgIds);
+      if (inFlightList.length > 0) {
+        await this.pool.query(
+          `UPDATE messages
+           SET delivery_status = 'unknown',
+               timeout_at = COALESCE(timeout_at, dispatch_started_at, NOW()),
+               first_timeout_at = COALESCE(first_timeout_at, dispatch_started_at, NOW()),
+               updated_at = NOW()
+           WHERE delivery_status = 'queued'
+             AND dispatch_started_at IS NOT NULL
+             AND dispatch_started_at < NOW() - INTERVAL '5 seconds'
+             AND NOT (client_msg_id = ANY($1::text[]))`,
+          [inFlightList],
+        );
+      } else {
+        await this.pool.query(
+          `UPDATE messages
+           SET delivery_status = 'unknown',
+               timeout_at = COALESCE(timeout_at, dispatch_started_at, NOW()),
+               first_timeout_at = COALESCE(first_timeout_at, dispatch_started_at, NOW()),
+               updated_at = NOW()
+           WHERE delivery_status = 'queued'
+             AND dispatch_started_at IS NOT NULL
+             AND dispatch_started_at < NOW() - INTERVAL '5 seconds'`,
+        );
+      }
 
       const unknownRows = await this.pool.query<{
         id: string;
@@ -480,59 +604,111 @@ export class MessageService {
          WHERE m.delivery_status = 'unknown'`,
       );
 
-      for (const row of unknownRows.rows) {
-        try {
-          const found = await this.gateway.getMessageByClientId(
-            row.gateway_group_id,
-            row.client_msg_id,
-          );
-          if (found) {
-            await this.handleMessageSentEvent({
-              clientMsgId: row.client_msg_id,
-              msgId: found.msgId,
-              sentAt: found.sentAt,
-            });
-            continue;
-          }
-
-          // Confirmed 404: only act once > 2s after timeout_at (gateway convergence window)
-          if (row.elapsed_ms < this.timeoutConfirmMs) {
-            continue;
-          }
-
-          if (row.retry_count < 1) {
-            // Re-queue for one single retry with the SAME clientMsgId
-            await this.pool.query(
-              `UPDATE messages
-               SET delivery_status = 'queued',
-                   retry_count = retry_count + 1,
-                   dispatch_started_at = NULL,
-                   timeout_at = NULL,
-                   updated_at = NOW()
-               WHERE id = $1 AND delivery_status = 'unknown'`,
-              [row.id],
+      // F6: Reconcile unknown messages concurrently so one slow query cannot block others
+      await Promise.all(
+        unknownRows.rows.map(async (row) => {
+          try {
+            const found = await this.gateway.getMessageByClientId(
+              row.gateway_group_id,
+              row.client_msg_id,
             );
-          } else {
-            await this.pool.query(
-              `UPDATE messages
-               SET delivery_status = 'failed',
-                   fail_code = 'NETWORK_TIMEOUT',
-                   timeout_at = NULL,
-                   updated_at = NOW()
-               WHERE id = $1 AND delivery_status = 'unknown'`,
-              [row.id],
-            );
+            if (found) {
+              await this.handleMessageSentEvent({
+                clientMsgId: row.client_msg_id,
+                msgId: found.msgId,
+                sentAt: found.sentAt,
+              });
+              return;
+            }
+
+            // Confirmed 404: only act once > timeoutConfirmMs (2.1s) after timeout_at
+            if (row.elapsed_ms < this.timeoutConfirmMs) {
+              return;
+            }
+
+            if (row.retry_count < 1) {
+              await this.pool.query(
+                `UPDATE messages
+                 SET delivery_status = 'queued',
+                     retry_count = retry_count + 1,
+                     dispatch_started_at = NULL,
+                     timeout_at = NULL,
+                     updated_at = NOW()
+                 WHERE id = $1 AND delivery_status = 'unknown'`,
+                [row.id],
+              );
+            } else {
+              const upd = await this.pool.query(
+                `UPDATE messages
+                 SET delivery_status = 'failed',
+                     fail_code = 'NETWORK_TIMEOUT',
+                     timeout_at = NULL,
+                     updated_at = NOW()
+                 WHERE id = $1 AND delivery_status = 'unknown'`,
+                [row.id],
+              );
+              if (upd.rowCount && upd.rowCount > 0) {
+                await this.emitStatusUpdate(row.group_id, row.client_msg_id, 'failed');
+              }
+            }
+          } catch (err) {
+            if (err instanceof GatewayError && err.status === 503) {
+              // Stay unknown while by-client-id is unavailable; resolve on recovery
+              return;
+            }
           }
-        } catch (err) {
-          if (err instanceof GatewayError && err.status === 503) {
-            // Stay unknown while by-client-id is unavailable; resolve on recovery
-            continue;
-          }
-        }
-      }
+        }),
+      );
     } finally {
       this.reconciling = false;
     }
+  }
+
+  async handleMessageSentEventInTx(
+    client: pg.PoolClient,
+    params: { clientMsgId: string; msgId: string; sentAt: string },
+  ): Promise<{ groupId: string; ev: WsEventFrame } | null> {
+    const { clientMsgId, msgId, sentAt } = params;
+    const res = await client.query<{ id: string; group_id: string }>(
+      `SELECT id, group_id FROM messages WHERE client_msg_id = $1 FOR UPDATE`,
+      [clientMsgId],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      return null;
+    }
+
+    // F1: Merge & delete any standalone echo row with the same (group_id, msg_id), preserving media_url
+    const echoRes = await client.query<{ media_url: string | null }>(
+      `DELETE FROM messages
+       WHERE group_id = $1 AND msg_id = $2 AND id <> $3
+       RETURNING media_url`,
+      [row.group_id, msgId, row.id],
+    );
+    const echoMediaUrl = echoRes.rows[0]?.media_url ?? null;
+
+    await client.query(
+      `UPDATE messages
+       SET msg_id = $2,
+           sent_at = $3::timestamptz,
+           delivery_status = 'sent',
+           fail_code = NULL,
+           timeout_at = NULL,
+           first_timeout_at = NULL,
+           media_url = COALESCE(media_url, $4),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [row.id, msgId, sentAt, echoMediaUrl],
+    );
+
+    const ev = await recordEvent(client, 'message', {
+      groupId: row.group_id,
+      msgId,
+      clientMsgId,
+      isOwn: true,
+      deliveryStatus: 'sent',
+    });
+    return { groupId: row.group_id, ev };
   }
 
   async handleMessageSentEvent(params: {
@@ -540,49 +716,19 @@ export class MessageService {
     msgId: string;
     sentAt: string;
   }): Promise<void> {
-    const { clientMsgId, msgId, sentAt } = params;
-
-    const outcome = await withTransaction(this.pool, async (client) => {
-      const res = await client.query<{ id: string; group_id: string }>(
-        `SELECT id, group_id FROM messages WHERE client_msg_id = $1 FOR UPDATE`,
-        [clientMsgId],
-      );
-      const row = res.rows[0];
-      if (!row) {
-        return null;
-      }
-
-      // If an echo row with the same (group_id, msg_id) already exists under a different id, remove the duplicate echo
-      await client.query(
-        `DELETE FROM messages WHERE group_id = $1 AND msg_id = $2 AND id <> $3`,
-        [row.group_id, msgId, row.id],
-      );
-
-      await client.query(
-        `UPDATE messages
-         SET msg_id = $2,
-             sent_at = $3::timestamptz,
-             delivery_status = 'sent',
-             fail_code = NULL,
-             timeout_at = NULL,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [row.id, msgId, sentAt],
-      );
-
-      const ev = await recordEvent(client, 'message', {
-        groupId: row.group_id,
-        msgId,
-        isOwn: true,
-      });
-      return { groupId: row.group_id, ev };
-    });
-
+    const outcome = await withTransaction(this.pool, (client) =>
+      this.handleMessageSentEventInTx(client, params),
+    );
     if (outcome) {
       this.eventBus.publish(outcome.ev);
       for (const listener of this.onMessageSentListeners) {
         try {
-          listener({ groupId: outcome.groupId, clientMsgId, msgId, sentAt });
+          listener({
+            groupId: outcome.groupId,
+            clientMsgId: params.clientMsgId,
+            msgId: params.msgId,
+            sentAt: params.sentAt,
+          });
         } catch {
           // Isolate listener errors
         }
@@ -590,9 +736,12 @@ export class MessageService {
     }
   }
 
-  async handleMessageFailedEvent(params: { clientMsgId: string; code: string }): Promise<void> {
+  async handleMessageFailedEventInTx(
+    client: pg.PoolClient,
+    params: { clientMsgId: string; code: string },
+  ): Promise<{ groupId: string; senderAccountId: string | null; events: WsEventFrame[] } | null> {
     const { clientMsgId, code } = params;
-    const res = await this.pool.query<{ id: string; group_id: string; sender_account_id: string | null }>(
+    const res = await client.query<{ id: string; group_id: string; sender_account_id: string | null }>(
       `UPDATE messages
        SET delivery_status = 'failed', fail_code = $2, timeout_at = NULL, updated_at = NOW()
        WHERE client_msg_id = $1
@@ -601,13 +750,164 @@ export class MessageService {
       [clientMsgId, code],
     );
     const row = res.rows[0];
-    if (!row) return;
+    if (!row) return null;
+
+    const events: WsEventFrame[] = [
+      await recordEvent(client, 'message', {
+        groupId: row.group_id,
+        msgId: null,
+        clientMsgId,
+        isOwn: true,
+        deliveryStatus: 'failed',
+      }),
+    ];
 
     if (code === 'GROUP_WRITE_FORBIDDEN') {
-      await this.markGroupUnreachable(row.group_id);
-    } else if (code === 'ACCOUNT_SUSPENDED' && row.sender_account_id) {
-      await this.accountService.markTerminalFromExternal(row.sender_account_id, 'suspended');
+      const unreachableEvents = await this.markGroupUnreachableInTx(client, row.group_id);
+      events.push(...unreachableEvents);
     }
+
+    return { groupId: row.group_id, senderAccountId: row.sender_account_id, events };
+  }
+
+  async handleMessageFailedEvent(params: { clientMsgId: string; code: string }): Promise<void> {
+    const outcome = await withTransaction(this.pool, (client) =>
+      this.handleMessageFailedEventInTx(client, params),
+    );
+    if (!outcome) return;
+    if (outcome.events.length > 0) {
+      this.eventBus.publish(outcome.events);
+    }
+    if (params.code === 'ACCOUNT_SUSPENDED' && outcome.senderAccountId) {
+      await this.accountService.markTerminalFromExternal(outcome.senderAccountId, 'suspended');
+    }
+  }
+
+  /**
+   * F1 & F2: Handles an inbound `message` event inside the caller's transaction.
+   * NEVER guesses outbound identity by text matching — own messages without an existing
+   * (group_id, msg_id) row are inserted as standalone `sent` rows and merged cleanly if/when
+   * `message_sent` arrives with the exact `clientMsgId <-> msgId` mapping.
+   */
+  async handleInboundMessageEventInTx(
+    client: pg.PoolClient,
+    params: {
+      gatewayGroupId: string;
+      msgId: string;
+      senderPlatformUserId: string;
+      text: string;
+      sentAt: string;
+      mediaUrl?: string;
+    },
+  ): Promise<InboundMessageResult> {
+    const { gatewayGroupId, msgId, senderPlatformUserId, text, sentAt, mediaUrl } = params;
+
+    const groupRes = await client.query<{ id: string; status: string; agent_enabled: boolean }>(
+      'SELECT id, status, agent_enabled FROM groups WHERE gateway_group_id = $1',
+      [gatewayGroupId],
+    );
+    const group = groupRes.rows[0];
+    if (!group) {
+      return { inserted: false, events: [] };
+    }
+
+    const accRes = await client.query<{ id: string }>(
+      'SELECT id FROM accounts WHERE platform_user_id = $1',
+      [senderPlatformUserId],
+    );
+    const ownAccountId = accRes.rows[0]?.id ?? null;
+    const isOwn = ownAccountId !== null;
+
+    // Dedup by (group_id, msg_id)
+    const dup = await client.query<{ id: string }>(
+      'SELECT id FROM messages WHERE group_id = $1 AND msg_id = $2',
+      [group.id, msgId],
+    );
+    if (dup.rowCount && dup.rowCount > 0) {
+      if (mediaUrl) {
+        await client.query(
+          'UPDATE messages SET media_url = COALESCE(media_url, $2) WHERE id = $1',
+          [dup.rows[0].id, mediaUrl],
+        );
+      }
+      return { inserted: false, events: [] };
+    }
+
+    if (isOwn) {
+      // F1: Insert as standalone own message (never hijack an unrelated queued row by text!)
+      const insOwn = await client.query<{ id: string }>(
+        `INSERT INTO messages (
+           group_id, msg_id, sender_account_id, sender_platform_user_id,
+           is_own, text, sent_at, delivery_status, media_url
+         )
+         VALUES ($1, $2, $3, $4, TRUE, $5, $6::timestamptz, 'sent', $7)
+         ON CONFLICT (group_id, msg_id) WHERE msg_id IS NOT NULL DO NOTHING
+         RETURNING id`,
+        [group.id, msgId, ownAccountId, senderPlatformUserId, text, sentAt, mediaUrl ?? null],
+      );
+      if (insOwn.rowCount === 0) {
+        return { inserted: false, events: [] };
+      }
+      const ev = await recordEvent(client, 'message', {
+        groupId: group.id,
+        msgId,
+        isOwn: true,
+        deliveryStatus: 'sent',
+      });
+      return {
+        inserted: true,
+        groupId: group.id,
+        msgId,
+        senderPlatformUserId,
+        text,
+        sentAt,
+        isOwn: true,
+        mediaUrl,
+        events: [ev],
+      };
+    }
+
+    // External user message
+    const insExt = await client.query<{ id: string }>(
+      `INSERT INTO messages (
+         group_id, msg_id, sender_account_id, sender_platform_user_id,
+         is_own, text, sent_at, delivery_status, media_url
+       )
+       VALUES ($1, $2, NULL, $3, FALSE, $4, $5::timestamptz, NULL, $6)
+       ON CONFLICT (group_id, msg_id) WHERE msg_id IS NOT NULL DO NOTHING
+       RETURNING id`,
+      [group.id, msgId, senderPlatformUserId, text, sentAt, mediaUrl ?? null],
+    );
+    if (insExt.rowCount === 0) {
+      return { inserted: false, events: [] };
+    }
+
+    // F2: Atomically enqueue into agent_pending_messages in the SAME transaction!
+    if (group.status === 'active' && group.agent_enabled) {
+      await client.query(
+        `INSERT INTO agent_pending_messages (group_id, msg_id, sender_platform_user_id, text, sent_at)
+         VALUES ($1, $2, $3, $4, $5::timestamptz)
+         ON CONFLICT (group_id, msg_id) DO NOTHING`,
+        [group.id, msgId, senderPlatformUserId, text, sentAt],
+      );
+    }
+
+    const ev = await recordEvent(client, 'message', {
+      groupId: group.id,
+      msgId,
+      isOwn: false,
+    });
+    return {
+      inserted: true,
+      groupId: group.id,
+      msgId,
+      senderPlatformUserId,
+      text,
+      sentAt,
+      isOwn: false,
+      mediaUrl,
+      events: [ev],
+    };
   }
 
   async handleInboundMessageEvent(params: {
@@ -618,158 +918,13 @@ export class MessageService {
     sentAt: string;
     mediaUrl?: string;
   }): Promise<InboundMessageResult> {
-    const { gatewayGroupId, msgId, senderPlatformUserId, text, sentAt, mediaUrl } = params;
-
-    const result = await withTransaction(this.pool, async (client) => {
-      const groupRes = await client.query<{ id: string }>(
-        'SELECT id FROM groups WHERE gateway_group_id = $1',
-        [gatewayGroupId],
-      );
-      const group = groupRes.rows[0];
-      if (!group) {
-        return { inserted: false, events: [] as WsEventFrame[] };
-      }
-
-      const accRes = await client.query<{ id: string }>(
-        'SELECT id FROM accounts WHERE platform_user_id = $1',
-        [senderPlatformUserId],
-      );
-      const ownAccountId = accRes.rows[0]?.id ?? null;
-      const isOwn = ownAccountId !== null;
-
-      // Dedup by (group_id, msg_id)
-      const dup = await client.query<{ id: string }>(
-        'SELECT id FROM messages WHERE group_id = $1 AND msg_id = $2',
-        [group.id, msgId],
-      );
-      if (dup.rowCount && dup.rowCount > 0) {
-        if (mediaUrl) {
-          await client.query(
-            'UPDATE messages SET media_url = COALESCE(media_url, $2) WHERE id = $1',
-            [dup.rows[0].id, mediaUrl],
-          );
-        }
-        return { inserted: false, events: [] as WsEventFrame[] };
-      }
-
-      if (isOwn) {
-        // Handle out-of-order echo arriving before message_sent: match pending outbound row
-        const pendingOwn = await client.query<{ id: string }>(
-          `SELECT id FROM messages
-           WHERE group_id = $1
-             AND sender_platform_user_id = $2
-             AND text = $3
-             AND is_own = TRUE
-             AND msg_id IS NULL
-             AND delivery_status IN ('queued', 'accepted', 'unknown')
-           ORDER BY id ASC
-           LIMIT 1
-           FOR UPDATE`,
-          [group.id, senderPlatformUserId, text],
-        );
-
-        if (pendingOwn.rows[0]) {
-          await client.query(
-            `UPDATE messages
-             SET msg_id = $2,
-                 sent_at = $3::timestamptz,
-                 delivery_status = 'sent',
-                 fail_code = NULL,
-                 timeout_at = NULL,
-                 media_url = COALESCE(media_url, $4),
-                 updated_at = NOW()
-             WHERE id = $1`,
-            [pendingOwn.rows[0].id, msgId, sentAt, mediaUrl ?? null],
-          );
-          const ev = await recordEvent(client, 'message', {
-            groupId: group.id,
-            msgId,
-            isOwn: true,
-          });
-          return {
-            inserted: true,
-            groupId: group.id,
-            msgId,
-            senderPlatformUserId,
-            text,
-            sentAt,
-            isOwn: true,
-            mediaUrl,
-            events: [ev],
-          };
-        }
-
-        // Backfilled message from an offline service account
-        const insOwn = await client.query<{ id: string }>(
-          `INSERT INTO messages (
-             group_id, msg_id, sender_account_id, sender_platform_user_id,
-             is_own, text, sent_at, delivery_status, media_url
-           )
-           VALUES ($1, $2, $3, $4, TRUE, $5, $6::timestamptz, 'sent', $7)
-           ON CONFLICT (group_id, msg_id) WHERE msg_id IS NOT NULL DO NOTHING
-           RETURNING id`,
-          [group.id, msgId, ownAccountId, senderPlatformUserId, text, sentAt, mediaUrl ?? null],
-        );
-        if (insOwn.rowCount === 0) {
-          return { inserted: false, events: [] as WsEventFrame[] };
-        }
-        const ev = await recordEvent(client, 'message', {
-          groupId: group.id,
-          msgId,
-          isOwn: true,
-        });
-        return {
-          inserted: true,
-          groupId: group.id,
-          msgId,
-          senderPlatformUserId,
-          text,
-          sentAt,
-          isOwn: true,
-          mediaUrl,
-          events: [ev],
-        };
-      }
-
-      // External user message
-      const insExt = await client.query<{ id: string }>(
-        `INSERT INTO messages (
-           group_id, msg_id, sender_account_id, sender_platform_user_id,
-           is_own, text, sent_at, delivery_status, media_url
-         )
-         VALUES ($1, $2, NULL, $3, FALSE, $4, $5::timestamptz, NULL, $6)
-         ON CONFLICT (group_id, msg_id) WHERE msg_id IS NOT NULL DO NOTHING
-         RETURNING id`,
-        [group.id, msgId, senderPlatformUserId, text, sentAt, mediaUrl ?? null],
-      );
-      if (insExt.rowCount === 0) {
-        return { inserted: false, events: [] as WsEventFrame[] };
-      }
-
-      const ev = await recordEvent(client, 'message', {
-        groupId: group.id,
-        msgId,
-        isOwn: false,
-      });
-      return {
-        inserted: true,
-        groupId: group.id,
-        msgId,
-        senderPlatformUserId,
-        text,
-        sentAt,
-        isOwn: false,
-        mediaUrl,
-        events: [ev],
-      };
-    });
-
-    if (result.events.length > 0) {
-      this.eventBus.publish(result.events);
+    const res = await withTransaction(this.pool, (client) =>
+      this.handleInboundMessageEventInTx(client, params),
+    );
+    if (res.events.length > 0) {
+      this.eventBus.publish(res.events);
     }
-
-    const { events: _events, ...summary } = result;
-    return summary;
+    return res;
   }
 
   startWorkers(intervalMs = 150): void {
