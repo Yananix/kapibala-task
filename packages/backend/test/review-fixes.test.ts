@@ -1132,4 +1132,43 @@ describe('Technical Review Fixes (F1-F12)', () => {
       await app.close();
     }
   });
+
+  it('Upgrade 9->11: historical seq gaps preserve pre-upgrade sinceSeq watermark so post-upgrade events are never skipped', async () => {
+    // Simulate a schema 9 database where seq had gaps (only seq=18 and seq=20 exist, serial=20)
+    await pool.query('DROP INDEX IF EXISTS idx_system_events_unpublished');
+    await pool.query('DROP INDEX IF EXISTS uq_system_events_published_seq');
+    await pool.query('ALTER TABLE system_events DROP COLUMN IF EXISTS published_seq');
+    await pool.query('DROP SEQUENCE IF EXISTS system_events_published_seq');
+    await pool.query('DELETE FROM schema_migrations WHERE version >= 10');
+
+    await pool.query('TRUNCATE TABLE system_events RESTART IDENTITY');
+    await pool.query(
+      `INSERT INTO system_events (seq, type, payload) VALUES
+       (18, 'account_status_changed', '{"accountId":"acc-1"}'::jsonb),
+       (20, 'account_status_changed', '{"accountId":"acc-2"}'::jsonb)`,
+    );
+    await pool.query("SELECT setval(pg_get_serial_sequence('system_events', 'seq'), 20, true)");
+
+    // Run migrations 010 + 011 (schema 9 -> 11)
+    const migRes = await runMigrations(pool);
+    expect(migRes.applied).toEqual([10, 11]);
+
+    // Insert a brand-new event after upgrade
+    await pool.query(
+      `INSERT INTO system_events (type, payload)
+       VALUES ('account_status_changed', '{"accountId":"acc-post-upgrade"}'::jsonb)`,
+    );
+
+    // Pre-upgrade client reconnecting with old cursor sinceSeq=20 MUST receive the new event (>= 21)!
+    const config = loadConfig({ DATABASE_URL: testDbUrl, GATEWAY_URL: gatewayUrl, AGENT_URL: agentUrl });
+    const app = await buildApp({ config, pool, startBackgroundWorkers: false });
+    try {
+      const replayed = await app.eventBus.getEventsSince(pool, 20);
+      expect(replayed).toHaveLength(1);
+      expect(replayed[0].seq).toBeGreaterThan(20);
+      expect(replayed[0].payload.accountId).toBe('acc-post-upgrade');
+    } finally {
+      await app.close();
+    }
+  });
 });
